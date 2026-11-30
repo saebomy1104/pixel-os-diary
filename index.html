@@ -25814,55 +25814,563 @@
       }
       window.addEventListener('load', syncMobileWidgetOrdersFromState);
     })();
-    // 우측 하단 Netlify 배지 숨기기
-(function () {
-  function isSmallBottomRightBadge(el) {
-    if (!el || !el.getBoundingClientRect) return false;
-    const r = el.getBoundingClientRect();
-    const nearBottomRight =
-      r.right >= window.innerWidth - 40 &&
-      r.bottom >= window.innerHeight - 40 &&
-      r.width > 0 &&
-      r.width < 240 &&
-      r.height > 0 &&
-      r.height < 64;
-    if (!nearBottomRight) return false;
+// ==================== [업그레이드 패치] 일정 카테고리 연동 · 시간 지정 · 일기 삭제 모달 ====================
+    (function applyDiaryScheduleAndDeleteUpgrade() {
+      let editingEventId = '';
+      let pendingDeleteDailyKey = '';
 
-    const text = ((el.innerText || el.textContent || '') + ' ' + (el.id || '') + ' ' + (el.className || '')).toLowerCase();
-    return text.includes('netlify') || el.tagName === 'IFRAME';
-  }
+      // 1) 시간 배지 & 형광펜 느낌 연한 일정 배경용 스타일 주입
+      function injectUpgradeStylesAndUI() {
+        if (!document.getElementById('diary-timed-event-style')) {
+          const st = document.createElement('style');
+          st.id = 'diary-timed-event-style';
+          st.textContent = `
+            .timed-event-bar {
+              display: flex !important;
+              align-items: center !important;
+              gap: 4px !important;
+            }
+            .timed-event-time-box {
+              display: inline-flex !important;
+              align-items: center !important;
+              justify-content: center !important;
+              height: 13px !important;
+              line-height: 1 !important;
+              padding: 0 4px !important;
+              font-size: 9px !important;
+              font-weight: 600 !important;
+              letter-spacing: -0.02em !important;
+              color: #2E231D !important;
+              border-radius: 0 !important;
+              border: 1px solid rgba(46, 35, 29, 0.22) !important;
+              flex-shrink: 0 !important;
+            }
+            @media (max-width: 767px) {
+              .timed-event-bar {
+                gap: 2.5px !important;
+              }
+              .timed-event-time-box {
+                height: 11px !important;
+                padding: 0 2.5px !important;
+                font-size: 7.5px !important;
+              }
+            }
+            .timed-event-title-txt {
+              min-width: 0 !important;
+              overflow: hidden !important;
+              text-overflow: clip !important;
+              white-space: nowrap !important;
+            }
+          `;
+          document.head.appendChild(st);
+        }
 
-  function hideOnlyNetlifyBadge(root) {
-    if (!root) return;
-    const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
-    for (const el of nodes) {
-      if (isSmallBottomRightBadge(el)) {
-        el.style.setProperty('display', 'none', 'important');
-        el.style.setProperty('visibility', 'hidden', 'important');
-        el.style.setProperty('opacity', '0', 'important');
-        el.style.setProperty('pointer-events', 'none', 'important');
+        // 일정 모달(event-modal) 내부 업그레이드
+        const eventCatSelect = document.getElementById('event-cat-select');
+        const eventTitleInput = document.getElementById('event-title-input');
+
+        if (eventTitleInput && !document.getElementById('event-start-time-input')) {
+          const formCard = eventTitleInput.closest('.cozy-sub-card');
+          const formHeader = formCard ? formCard.querySelector('p') : null;
+          if (formHeader) {
+            formHeader.id = 'event-form-mode-title';
+            const headerWrap = document.createElement('div');
+            headerWrap.className = 'flex items-center justify-between gap-2';
+            formHeader.parentNode.insertBefore(headerWrap, formHeader);
+            headerWrap.appendChild(formHeader);
+
+            const cancelEditBtn = document.createElement('button');
+            cancelEditBtn.type = 'button';
+            cancelEditBtn.id = 'event-cancel-edit-btn';
+            cancelEditBtn.className = 'hidden px-2 py-0.5 rounded-lg cozy-btn text-[11px] font-bold';
+            cancelEditBtn.textContent = '새 일정 모드로 전환 ✕';
+            cancelEditBtn.onclick = resetEventFormMode;
+            headerWrap.appendChild(cancelEditBtn);
+          }
+
+          const saveBtn = formCard ? formCard.querySelector('button[onclick*="saveNewEvent"]') : null;
+          if (saveBtn) saveBtn.id = 'event-submit-btn';
+
+          const timeBox = document.createElement('div');
+          timeBox.className = 'grid grid-cols-2 gap-2';
+          timeBox.innerHTML = `
+            <div>
+              <div class="flex items-center justify-between mb-1">
+                <label class="text-[11px] font-bold" style="color: var(--ink-soft);">시작 시간 (선택)</label>
+                <button type="button" onclick="document.getElementById('event-start-time-input').value=''; document.getElementById('event-end-time-input').value='';"
+                        class="text-[10px] underline hover:opacity-75" style="color: var(--ink-soft);">비우기(종일)</button>
+              </div>
+              <input id="event-start-time-input" type="time" class="w-full px-2.5 py-1.5 rounded-lg theme-input text-xs font-bold" />
+            </div>
+            <div>
+              <label class="block text-[11px] font-bold mb-1" style="color: var(--ink-soft);">종료 시간 (선택)</label>
+              <input id="event-end-time-input" type="time" class="w-full px-2.5 py-1.5 rounded-lg theme-input text-xs font-bold" />
+            </div>
+          `;
+          eventTitleInput.insertAdjacentElement('afterend', timeBox);
+        }
+
+        if (eventCatSelect && !document.getElementById('event-open-cat-mgr-btn')) {
+          const catManageBtn = document.createElement('button');
+          catManageBtn.type = 'button';
+          catManageBtn.id = 'event-open-cat-mgr-btn';
+          catManageBtn.className = 'px-2.5 py-1.5 rounded-lg cozy-btn text-xs font-bold shrink-0';
+          catManageBtn.innerHTML = '🏷️ 카테고리 관리';
+          catManageBtn.title = '카테고리 추가 · 이름/색상 수정 · 삭제';
+          catManageBtn.onclick = function () {
+            openCategoryModal();
+          };
+          eventCatSelect.insertAdjacentElement('afterend', catManageBtn);
+        }
+
+        const catModal = document.getElementById('category-modal');
+        if (catModal) catModal.style.zIndex = '60';
+
+        if (!document.getElementById('daily-delete-confirm-modal')) {
+          const delModal = document.createElement('div');
+          delModal.id = 'daily-delete-confirm-modal';
+          delModal.className = 'hidden fixed inset-0 z-[65] bg-black/40 backdrop-blur-[2px] flex items-center justify-center p-4 select-text';
+          delModal.onclick = function () { closeModal('daily-delete-confirm-modal'); };
+          delModal.innerHTML = `
+            <div class="os-window w-full max-w-sm rounded-2xl p-5 space-y-4" onclick="event.stopPropagation()">
+              <div class="flex items-center justify-between pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
+                <h3 class="text-sm sm:text-base font-bold text-rose-600">🗑️ 데일리 일기 삭제</h3>
+                <button type="button" onclick="closeModal('daily-delete-confirm-modal')" class="text-xs font-bold px-2 py-1 rounded-lg hover:opacity-70">✕</button>
+              </div>
+              <div class="space-y-1.5 text-xs sm:text-sm">
+                <p id="daily-delete-modal-date" class="font-bold" style="color: var(--accent);"></p>
+                <p class="leading-relaxed" style="color: var(--ink-dark);">정말 이 날짜의 일기를 삭제할까요?<br/>작성한 글, 기분, 노래, 위치, 첨부 사진이 모두 지워지며 복구할 수 없습니다.</p>
+              </div>
+              <div class="flex justify-end gap-2 pt-1">
+                <button type="button" onclick="closeModal('daily-delete-confirm-modal')" class="px-4 py-2 rounded-xl cozy-btn text-xs font-bold">취소</button>
+                <button type="button" onclick="confirmDeleteDailyEntry()" class="px-4 py-2 rounded-xl bg-rose-500 hover:bg-rose-600 text-white text-xs font-bold shadow-sm">네, 삭제할게요</button>
+              </div>
+            </div>
+          `;
+          document.body.appendChild(delModal);
+        }
       }
-      if (el.shadowRoot) {
-        hideOnlyNetlifyBadge(el.shadowRoot);
+
+      // 카테고리 색상을 연한 형광펜 톤으로 변환
+      function toHighlighterBgColor(hexColor) {
+        if (typeof mixHexColors === 'function') {
+          return mixHexColors(hexColor || '#FCE8E2', '#FFFFFF', 0.34);
+        }
+        return hexColor || '#FCE8E2';
       }
-    }
-  }
 
-  function run() {
-    hideOnlyNetlifyBadge(document);
-  }
+      function formatEventTimeRange(ev) {
+        if (!ev || !ev.startTime) return '';
+        return ev.endTime ? `${ev.startTime}~${ev.endTime}` : ev.startTime;
+      }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', run);
-  } else {
-    run();
-  }
-  window.addEventListener('load', () => {
-    run();
-    setTimeout(run, 500);
-    setTimeout(run, 1500);
-  });
-})();
+      function refreshEventCategorySelect(preferredId) {
+        const catSel = document.getElementById('event-cat-select');
+        if (!catSel) return;
+        const curVal = preferredId || catSel.value;
+        catSel.innerHTML = (state.categories || []).map(c =>
+          `<option value="${c.id}">${escapeHtml(c.name)}</option>`
+        ).join('');
+        if (curVal && (state.categories || []).some(c => c.id === curVal)) {
+          catSel.value = curVal;
+        }
+      }
+
+      window.resetEventFormMode = function () {
+        editingEventId = '';
+        const modeTitle = document.getElementById('event-form-mode-title');
+        if (modeTitle) modeTitle.textContent = '새 일정 추가';
+        document.getElementById('event-cancel-edit-btn')?.classList.add('hidden');
+        const submitBtn = document.getElementById('event-submit-btn');
+        if (submitBtn) submitBtn.textContent = '일정 저장하기';
+
+        const titleInp = document.getElementById('event-title-input');
+        const startInp = document.getElementById('event-start-time-input');
+        const endInp = document.getElementById('event-end-time-input');
+        const repInp = document.getElementById('event-repeat-input');
+        const dateInp = document.getElementById('event-date-input');
+        if (titleInp) titleInp.value = '';
+        if (startInp) startInp.value = '';
+        if (endInp) endInp.value = '';
+        if (repInp) repInp.checked = false;
+        if (dateInp) dateInp.value = selectedModalDateKey;
+        refreshEventCategorySelect();
+      };
+
+      window.startEditEventItem = function (evId) {
+        injectUpgradeStylesAndUI();
+        const ev = (state.events || []).find(e => e.id === evId);
+        if (!ev) return;
+        editingEventId = ev.id;
+
+        const modeTitle = document.getElementById('event-form-mode-title');
+        if (modeTitle) modeTitle.textContent = '✏️ 선택한 일정 수정';
+        document.getElementById('event-cancel-edit-btn')?.classList.remove('hidden');
+        const submitBtn = document.getElementById('event-submit-btn');
+        if (submitBtn) submitBtn.textContent = '일정 수정 완료';
+
+        const dateInp = document.getElementById('event-date-input');
+        const titleInp = document.getElementById('event-title-input');
+        const startInp = document.getElementById('event-start-time-input');
+        const endInp = document.getElementById('event-end-time-input');
+        const repInp = document.getElementById('event-repeat-input');
+
+        if (dateInp) dateInp.value = ev.date || selectedModalDateKey;
+        if (titleInp) titleInp.value = ev.title || '';
+        if (startInp) startInp.value = ev.startTime || '';
+        if (endInp) endInp.value = ev.endTime || '';
+        if (repInp) repInp.checked = Boolean(ev.repeatYearly);
+        refreshEventCategorySelect(ev.categoryId);
+        titleInp?.focus();
+      };
+
+      // 2) 시간 지정 일정은 연한 형광펜 배경 + 내부 작은 사각 시간 박스 HTML 생성
+      function buildCalendarEventBarHTML(ev, extraCls = '') {
+        const cat = getCategory(ev.categoryId);
+        const origColor = cat.color || '#E8D7F1';
+        const hasTime = Boolean(ev.startTime);
+        const timeLabel = ev.startTime || '';
+        const barBg = hasTime ? toHighlighterBgColor(origColor) : origColor;
+        const barCls = hasTime
+          ? `monthly-event-bar timed-event-bar ${extraCls}`.trim()
+          : `monthly-event-bar ${extraCls}`.trim();
+        const fullTooltip = `${timeLabel ? `[${timeLabel}${ev.endTime ? `~${ev.endTime}` : ''}] ` : ''}${ev.rawTitle || ev.title}`;
+
+        if (hasTime) {
+          return `
+            <div class="${barCls}"
+                 style="background-color: ${barBg}; border-left: 2.5px solid ${origColor};"
+                 title="${escapeHtml(fullTooltip)}">
+              <span class="timed-event-time-box" style="background-color: ${origColor};">${escapeHtml(timeLabel)}</span>
+              <span class="timed-event-title-txt">${escapeHtml(ev.rawTitle || ev.title)}</span>
+            </div>
+          `;
+        }
+
+        return `
+          <div class="${barCls}"
+               style="background-color: ${barBg};"
+               title="${escapeHtml(fullTooltip)}">
+            ${escapeHtml(ev.rawTitle || ev.title)}
+          </div>
+        `;
+      }
+
+      window.getEventsForDate = function (dateKey, yearlyOnly = false) {
+        const [, m, d] = dateKey.split('-');
+        const mdSuffix = `-${m}-${d}`;
+        const matchedList = (state.events || []).filter(ev => {
+          const matched = ev.repeatYearly ? ev.date.endsWith(mdSuffix) : ev.date === dateKey;
+          if (!matched) return false;
+          if (yearlyOnly) {
+            const cat = getCategory(ev.categoryId);
+            return Boolean(cat && cat.showInYearly);
+          }
+          return true;
+        });
+
+        matchedList.sort((a, b) => {
+          const ta = a.startTime || '99:99';
+          const tb = b.startTime || '99:99';
+          if (ta !== tb) return ta.localeCompare(tb);
+          return 0;
+        });
+
+        return matchedList.map(ev => ({
+          ...ev,
+          rawTitle: ev.title || ''
+        }));
+      };
+
+      // 먼슬리 & 미니달력 렌더 시 시간 지정 일정에 연한 형광펜 배경과 작은 시간 박스 적용
+      const origRenderMonthlyView = window.renderMonthlyView;
+      window.renderMonthlyView = function (container) {
+        origRenderMonthlyView(container);
+        const year = cursorDate.getFullYear();
+        const month = cursorDate.getMonth();
+        const firstDay = getLeadingEmptyDays(year, month);
+        const daysInMonth = new Date(year, month + 1, 0).getDate();
+
+        container.querySelectorAll('.diary-monthly-cell').forEach(cell => {
+          const numSpan = cell.querySelector('span.rounded-full');
+          const dayNum = Number((numSpan?.textContent || '').trim());
+          if (!dayNum || dayNum < 1 || dayNum > daysInMonth) return;
+          const dk = `${year}-${String(month + 1).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+          const evs = getEventsForDate(dk, false);
+          const barContainer = cell.querySelector('.flex.flex-col.gap-\\[1\\.5px\\]');
+          if (barContainer) {
+            barContainer.innerHTML = evs.slice(0, 4).map(ev => buildCalendarEventBarHTML(ev, 'diary-event-bar')).join('');
+          }
+        });
+      };
+
+      const origBuildMiniCalWidgetHTML = window.buildMiniCalWidgetHTML;
+      window.buildMiniCalWidgetHTML = function (pos) {
+        const html = origBuildMiniCalWidgetHTML(pos);
+        const temp = document.createElement('div');
+        temp.innerHTML = html;
+        const y = widgetMiniCalDate.getFullYear();
+        const m = widgetMiniCalDate.getMonth();
+        const daysInMonth = new Date(y, m + 1, 0).getDate();
+
+        temp.querySelectorAll('.minical-day-cell').forEach(cell => {
+          const numSpan = cell.querySelector('span.rounded-full');
+          const dayNum = Number((numSpan?.textContent || '').trim());
+          if (!dayNum || dayNum < 1 || dayNum > daysInMonth) return;
+          const dk = `${y}-${String(m + 1).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+          const evs = getEventsForDate(dk, false);
+          const maxVisible = Number(pos?.hPx) > 420 ? 5 : 3;
+          const barContainer = cell.querySelector('.flex.flex-col.gap-\\[1\\.5px\\]');
+          if (barContainer) {
+            barContainer.innerHTML = evs.slice(0, maxVisible).map(ev => buildCalendarEventBarHTML(ev, 'minical-event-bar')).join('');
+          }
+        });
+
+        return temp.innerHTML;
+      };
+
+      // 3) 카테고리 추가·수정·삭제 시 일정 모달 동기화
+      const origAddCategory = window.addCategory;
+      window.addCategory = function () {
+        origAddCategory();
+        const newest = state.categories[state.categories.length - 1];
+        refreshEventCategorySelect(newest?.id);
+        renderEventModalList();
+      };
+
+      const origUpdateCategoryName = window.updateCategoryName;
+      window.updateCategoryName = function (id, name) {
+        origUpdateCategoryName(id, name);
+        refreshEventCategorySelect();
+        renderEventModalList();
+      };
+
+      const origUpdateCategoryColor = window.updateCategoryColor;
+      window.updateCategoryColor = function (id, color) {
+        origUpdateCategoryColor(id, color);
+        renderEventModalList();
+      };
+
+      window.deleteCategory = function (id) {
+        if ((state.categories || []).length <= 1) {
+          return showToast('최소 1개의 카테고리는 남겨두어야 합니다.');
+        }
+        const fallbackCat = state.categories.find(c => c.id !== id);
+        state.categories = state.categories.filter(c => c.id !== id);
+        if (fallbackCat) {
+          (state.events || []).forEach(ev => {
+            if (ev.categoryId === id) ev.categoryId = fallbackCat.id;
+          });
+        }
+        saveState();
+        renderCategoryModalList();
+        refreshEventCategorySelect();
+        renderEventModalList();
+        if (winState.diary.open) renderDiary();
+        renderDesktopWidgets();
+        showToast('카테고리가 삭제되었습니다.');
+      };
+
+      // 4) 일정 모달 열기 · 목록 렌더링 · 저장/수정
+      window.openEventModal = function (dateKey) {
+        injectUpgradeStylesAndUI();
+        selectedModalDateKey = dateKey || formatDateKey(TODAY);
+        const d = parseDateKey(selectedModalDateKey);
+        const korDays = ['일', '월', '화', '수', '목', '금', '토'];
+        document.getElementById('event-modal-date-title').textContent = `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 (${korDays[d.getDay()]})`;
+
+        resetEventFormMode();
+        renderEventModalList();
+        document.getElementById('event-modal').classList.remove('hidden');
+        setTimeout(() => document.getElementById('event-title-input')?.focus(), 40);
+      };
+
+      window.renderEventModalList = function () {
+        const box = document.getElementById('event-modal-list');
+        if (!box) return;
+        const evs = getEventsForDate(selectedModalDateKey, false);
+        if (evs.length === 0) {
+          box.innerHTML = `<p class="text-xs py-3 text-center" style="color: var(--ink-soft);">등록된 일정이 없습니다. 아래에서 시간과 카테고리를 골라 추가해 보세요.</p>`;
+          return;
+        }
+        box.innerHTML = evs.map(ev => {
+          const cat = getCategory(ev.categoryId);
+          const timeRange = formatEventTimeRange(ev);
+          return `
+            <div class="p-2.5 rounded-xl cozy-card flex items-center justify-between gap-2 text-xs">
+              <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold text-[#2E231D] shrink-0" style="background-color: ${cat.color};">
+                  ${escapeHtml(cat.name)}
+                </span>
+                ${timeRange ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold tabular-nums text-[#2E231D] shrink-0" style="background-color: ${cat.color};">${escapeHtml(timeRange)}</span>` : ''}
+                <span class="font-bold break-all">${escapeHtml(ev.rawTitle || ev.title)}</span>
+                ${ev.repeatYearly ? `<span class="text-[10px] px-1.5 py-0.5 rounded cozy-sub-card shrink-0">매년</span>` : ''}
+              </div>
+              <div class="flex items-center gap-1 shrink-0">
+                <button type="button" onclick="startEditEventItem('${ev.id}')" class="px-1.5 py-0.5 rounded cozy-btn text-[11px] font-bold">수정</button>
+                <button type="button" onclick="deleteEventItem('${ev.id}')" class="text-red-400 hover:text-red-600 px-1.5 font-bold">삭제</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+      };
+
+      window.saveNewEvent = function () {
+        injectUpgradeStylesAndUI();
+        const titleInp = document.getElementById('event-title-input');
+        const dateInp = document.getElementById('event-date-input');
+        const startInp = document.getElementById('event-start-time-input');
+        const endInp = document.getElementById('event-end-time-input');
+        const catSel = document.getElementById('event-cat-select');
+        const repInp = document.getElementById('event-repeat-input');
+
+        const title = (titleInp?.value || '').trim();
+        const dateVal = (dateInp?.value || selectedModalDateKey || formatDateKey(TODAY)).trim();
+        const startTime = (startInp?.value || '').trim();
+        const endTime = (endInp?.value || '').trim();
+
+        if (!title) return showToast('일정 내용을 입력해 주세요.');
+        if (!startTime && endTime) return showToast('종료 시간을 지정하려면 시작 시간도 함께 선택해 주세요.');
+        if (startTime && endTime && endTime < startTime) {
+          return showToast('종료 시간은 시작 시간보다 빠를 수 없습니다.');
+        }
+
+        selectedModalDateKey = dateVal;
+        const d = parseDateKey(selectedModalDateKey);
+        const korDays = ['일', '월', '화', '수', '목', '금', '토'];
+        document.getElementById('event-modal-date-title').textContent = `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 (${korDays[d.getDay()]})`;
+
+        const categoryId = catSel?.value || (state.categories[0]?.id || 'cat_life');
+        const repeatYearly = Boolean(repInp?.checked);
+
+        if (editingEventId) {
+          const target = (state.events || []).find(e => e.id === editingEventId);
+          if (target) {
+            target.date = dateVal;
+            target.title = title;
+            target.startTime = startTime;
+            target.endTime = endTime;
+            target.categoryId = categoryId;
+            target.repeatYearly = repeatYearly;
+          }
+          resetEventFormMode();
+          showToast('일정이 수정되었습니다!');
+        } else {
+          state.events.push({
+            id: 'ev_' + Date.now(),
+            date: dateVal,
+            title,
+            startTime,
+            endTime,
+            categoryId,
+            repeatYearly
+          });
+          resetEventFormMode();
+          showToast('일정이 저장되었습니다!');
+        }
+
+        saveState();
+        renderEventModalList();
+        if (winState.diary.open) renderDiary();
+        renderDesktopWidgets();
+      };
+
+      const origDeleteEventItem = window.deleteEventItem;
+      window.deleteEventItem = function (id) {
+        if (editingEventId === id) resetEventFormMode();
+        origDeleteEventItem(id);
+      };
+
+      // 5) 데일리 일기 삭제 버튼 & 삭제 확인 모달 연결
+      function hasAnyDailyContent(dateKey) {
+        const entry = state.daily?.[dateKey];
+        if (!entry) return false;
+        return Boolean(
+          (entry.text && entry.text.trim()) ||
+          (entry.song && entry.song.trim()) ||
+          entry.mood ||
+          entry.location ||
+          (Array.isArray(entry.photos) && entry.photos.length > 0)
+        );
+      }
+
+      window.openDeleteDailyModal = function (dateKey) {
+        injectUpgradeStylesAndUI();
+        const targetKey = dateKey || formatDateKey(cursorDate);
+        if (!hasAnyDailyContent(targetKey)) {
+          return showToast('아직 삭제할 일기 내용이 없습니다.');
+        }
+        pendingDeleteDailyKey = targetKey;
+        const d = parseDateKey(targetKey);
+        const korDays = ['일', '월', '화', '수', '목', '금', '토'];
+        const dateEl = document.getElementById('daily-delete-modal-date');
+        if (dateEl) {
+          dateEl.textContent = `📅 ${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 (${korDays[d.getDay()]}) 일기`;
+        }
+        document.getElementById('daily-delete-confirm-modal')?.classList.remove('hidden');
+      };
+
+      window.confirmDeleteDailyEntry = function () {
+        if (!pendingDeleteDailyKey) return;
+        delete state.daily[pendingDeleteDailyKey];
+        pendingDeleteDailyKey = '';
+        dailyEditMode = false;
+        closeModal('daily-delete-confirm-modal');
+        saveState();
+        if (winState.diary.open) renderDiary();
+        renderDesktopWidgets();
+        showToast('데일리 일기가 깨끗하게 삭제되었습니다.');
+      };
+
+      const origRenderDailyView = window.renderDailyView;
+      window.renderDailyView = function (container) {
+        origRenderDailyView(container);
+        injectUpgradeStylesAndUI();
+
+        const key = formatDateKey(cursorDate);
+        const hasContent = hasAnyDailyContent(key);
+
+        const editBtn = container.querySelector('button[onclick*="dailyEditMode = true"]');
+        if (editBtn && !container.querySelector('[data-daily-del-btn]')) {
+          const btnGroup = document.createElement('div');
+          btnGroup.className = 'flex items-center gap-1.5';
+          editBtn.parentNode.insertBefore(btnGroup, editBtn);
+          btnGroup.appendChild(editBtn);
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.setAttribute('data-daily-del-btn', '1');
+          delBtn.className = 'px-3 py-1.5 rounded-xl cozy-btn text-xs font-bold text-rose-500 hover:bg-rose-50';
+          delBtn.textContent = '🗑️ 일기 삭제';
+          delBtn.onclick = function () { openDeleteDailyModal(key); };
+          btnGroup.appendChild(delBtn);
+        }
+
+        const finishBtn = container.querySelector('button[onclick*="finishDailyEdit"]');
+        if (finishBtn && hasContent && !container.querySelector('[data-daily-del-btn]')) {
+          const btnGroup = document.createElement('div');
+          btnGroup.className = 'flex items-center gap-1.5';
+          finishBtn.parentNode.insertBefore(btnGroup, finishBtn);
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.setAttribute('data-daily-del-btn', '1');
+          delBtn.className = 'px-3 py-2 rounded-xl cozy-btn text-xs sm:text-sm font-bold text-rose-500 hover:bg-rose-50';
+          delBtn.textContent = '🗑️ 일기 삭제';
+          delBtn.onclick = function () { openDeleteDailyModal(key); };
+
+          btnGroup.appendChild(delBtn);
+          btnGroup.appendChild(finishBtn);
+        }
+      };
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', injectUpgradeStylesAndUI);
+      } else {
+        injectUpgradeStylesAndUI();
+      }
+    })();
+
   </script>
 </body>
 </html>
