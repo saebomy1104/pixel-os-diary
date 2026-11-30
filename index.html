@@ -28513,6 +28513,414 @@
       }
     })();
 
+// ==================== [안전 패치] 드라이브 덮어쓰기 버튼 숨김 & 이중 경고창 ====================
+    (function applyCloudConflictSafetyPatch() {
+      function hideDangerousPushButton() {
+        const modalBody = document.getElementById('profile-account-modal-body');
+        if (!modalBody) return;
+        const pushBtn = modalBody.querySelector(`button[onclick*="resolveGoogleCloudConflict('push')"]`);
+        if (pushBtn) {
+          pushBtn.style.display = 'none';
+        }
+      }
+
+      const origRenderProfileModal = window.renderProfileModal;
+      if (typeof origRenderProfileModal === 'function' && !origRenderProfileModal.__safePushHooked) {
+        window.renderProfileModal = function () {
+          const ret = origRenderProfileModal.apply(this, arguments);
+          hideDangerousPushButton();
+          return ret;
+        };
+        window.renderProfileModal.__safePushHooked = true;
+      }
+
+      const origResolveConflict = window.resolveGoogleCloudConflict;
+      if (typeof origResolveConflict === 'function' && !origResolveConflict.__safePushHooked) {
+        window.resolveGoogleCloudConflict = async function (choice) {
+          if (choice === 'push') {
+            const ok = window.confirm(
+              '⚠️ 주의!\n\n현재 기기의 기록으로 구글 드라이브를 덮어쓰면, 기존에 드라이브에 저장되어 있던 기록이 모두 영구 삭제됩니다.\n\n정말 현재 기기 기록으로 덮어쓰시겠습니까?'
+            );
+            if (!ok) {
+              if (typeof showToast === 'function') showToast('덮어쓰기가 취소되었습니다.');
+              return;
+            }
+          }
+          return origResolveConflict.apply(this, arguments);
+        };
+        window.resolveGoogleCloudConflict.__safePushHooked = true;
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', hideDangerousPushButton);
+      } else {
+        hideDangerousPushButton();
+      }
+    })();
+
+// ==================== [대용량 사진 패치] IndexedDB + 구글 드라이브 개별 이미지 분리 저장 ====================
+    (function applyUnlimitedMediaDriveStoragePatch() {
+      const DB_NAME = 'cozy_pixel_media_db_v1';
+      const STORE_NAME = 'images';
+      const MEDIA_PREFIX = 'cozymedia:';
+
+      const memoryUrlCache = new Map();
+      const pendingFetchMap = new Map();
+      let dbPromise = null;
+      let uploadQueueRunning = false;
+
+      // 1) IndexedDB 열기
+      function openMediaDB() {
+        if (dbPromise) return dbPromise;
+        dbPromise = new Promise((resolve, reject) => {
+          const req = indexedDB.open(DB_NAME, 1);
+          req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains(STORE_NAME)) {
+              db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        return dbPromise;
+      }
+
+      async function idbPutImage(record) {
+        const db = await openMediaDB();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).put(record);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      }
+
+      async function idbGetImage(id) {
+        const db = await openMediaDB();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const req = tx.objectStore(STORE_NAME).get(id);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => reject(req.error);
+        });
+      }
+
+      async function idbGetUnsyncedImages() {
+        const db = await openMediaDB();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const req = tx.objectStore(STORE_NAME).getAll();
+          req.onsuccess = () => {
+            const all = Array.isArray(req.result) ? req.result : [];
+            resolve(all.filter(item => item && !item.synced && item.blob));
+          };
+          req.onerror = () => reject(req.error);
+        });
+      }
+
+      function dataUrlToBlob(dataUrl) {
+        const [header, b64] = String(dataUrl).split(',');
+        const mimeMatch = header.match(/:(.*?);/);
+        const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+        const bin = atob(b64);
+        const arr = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+        return new Blob([arr], { type: mime });
+      }
+
+      function ensureMediaDriveMap() {
+        if (typeof state !== 'undefined' && state) {
+          if (!state.mediaDriveMap || typeof state.mediaDriveMap !== 'object') {
+            state.mediaDriveMap = {};
+          }
+          return state.mediaDriveMap;
+        }
+        return {};
+      }
+
+      function hasValidGoogleToken() {
+        return (
+          typeof googleCloudRuntime !== 'undefined' &&
+          Boolean(googleCloudRuntime.accessToken) &&
+          Date.now() < (googleCloudRuntime.expiresAt || 0) - 10000
+        );
+      }
+
+      // 2) 구글 드라이브(appDataFolder)에 개별 이미지 파일 업로드
+      async function uploadSingleMediaToDrive(record) {
+        if (!hasValidGoogleToken() || !record || !record.blob) return false;
+        try {
+          const map = ensureMediaDriveMap();
+          if (map[record.id]) {
+            record.driveId = map[record.id];
+            record.synced = true;
+            await idbPutImage(record);
+            return true;
+          }
+
+          const mime = record.blob.type || 'image/webp';
+          const ext = mime.includes('webp') ? 'webp' : 'jpg';
+          const metadata = {
+            name: `media_${record.id}.${ext}`,
+            parents: ['appDataFolder'],
+            mimeType: mime
+          };
+
+          const form = new FormData();
+          form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+          form.append('file', record.blob);
+
+          const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${googleCloudRuntime.accessToken}` },
+            body: form
+          });
+
+          if (!res.ok) return false;
+          const data = await res.json();
+          if (data && data.id) {
+            record.driveId = data.id;
+            record.synced = true;
+            await idbPutImage(record);
+            map[record.id] = data.id;
+            if (typeof saveState === 'function') saveState();
+            return true;
+          }
+        } catch (e) {}
+        return false;
+      }
+
+      async function flushUnsyncedMediaToDrive() {
+        if (uploadQueueRunning || !hasValidGoogleToken()) return;
+        uploadQueueRunning = true;
+        try {
+          const unsynced = await idbGetUnsyncedImages();
+          for (const rec of unsynced) {
+            if (!hasValidGoogleToken()) break;
+            await uploadSingleMediaToDrive(rec);
+          }
+        } catch (e) {}
+        uploadQueueRunning = false;
+      }
+
+      // 3) 구글 드라이브에서 개별 이미지 파일 다운로드 후 IndexedDB 캐시
+      async function downloadMediaFromDrive(mediaId) {
+        if (!hasValidGoogleToken()) return null;
+        try {
+          const map = ensureMediaDriveMap();
+          let fileId = map[mediaId] || '';
+
+          if (!fileId) {
+            const q = encodeURIComponent(`name contains 'media_${mediaId}.' and trashed=false`);
+            const searchRes = await fetch(
+              `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${q}&fields=files(id)&pageSize=1`,
+              { headers: { Authorization: `Bearer ${googleCloudRuntime.accessToken}` } }
+            );
+            if (searchRes.ok) {
+              const sData = await searchRes.json();
+              fileId = sData.files?.[0]?.id || '';
+              if (fileId) map[mediaId] = fileId;
+            }
+          }
+
+          if (!fileId) return null;
+
+          const fileRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+            { headers: { Authorization: `Bearer ${googleCloudRuntime.accessToken}` } }
+          );
+          if (!fileRes.ok) return null;
+
+          const blob = await fileRes.blob();
+          await idbPutImage({ id: mediaId, blob, driveId: fileId, synced: true, createdAt: Date.now() });
+          return blob;
+        } catch (e) {
+          return null;
+        }
+      }
+
+      // 4) cozymedia:<id> 토큰을 브라우저용 blob URL로 변환
+      async function resolveMediaTokenToBlobUrl(token) {
+        if (!token || !token.startsWith(MEDIA_PREFIX)) return token;
+        if (memoryUrlCache.has(token)) return memoryUrlCache.get(token);
+        if (pendingFetchMap.has(token)) return pendingFetchMap.get(token);
+
+        const mediaId = token.slice(MEDIA_PREFIX.length);
+        const promise = (async () => {
+          try {
+            let rec = await idbGetImage(mediaId);
+            let blob = rec?.blob || null;
+            if (!blob) {
+              blob = await downloadMediaFromDrive(mediaId);
+            }
+            if (blob) {
+              const url = URL.createObjectURL(blob);
+              memoryUrlCache.set(token, url);
+              return url;
+            }
+          } catch (e) {}
+          return '';
+        })();
+
+        pendingFetchMap.set(token, promise);
+        const result = await promise;
+        pendingFetchMap.delete(token);
+        return result;
+      }
+
+      // 5) 새 사진 업로드(compressImage)를 가로채서 IndexedDB + Drive로 자동 분리 저장
+      const origCompressImage = window.compressImage;
+      if (typeof origCompressImage === 'function' && !origCompressImage.__mediaDbHooked) {
+        window.compressImage = async function (file, maxDim = 920, quality = 0.78) {
+          const dataUrl = await origCompressImage.apply(this, arguments);
+          // 프로필 사진(320px 이하)은 PWA 아이콘 즉시 반영을 위해 기존 방식 유지
+          if (!dataUrl || !String(dataUrl).startsWith('data:image/') || Number(maxDim) <= 350) {
+            return dataUrl;
+          }
+
+          try {
+            const blob = dataUrlToBlob(dataUrl);
+            const mediaId = 'img_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+            const token = MEDIA_PREFIX + mediaId;
+            const record = { id: mediaId, blob, driveId: null, synced: false, createdAt: Date.now() };
+
+            await idbPutImage(record);
+            const blobUrl = URL.createObjectURL(blob);
+            memoryUrlCache.set(token, blobUrl);
+
+            // 구글 로그인 상태면 백그라운드로 드라이브에 개별 파일 업로드
+            setTimeout(() => flushUnsyncedMediaToDrive(), 50);
+            return token;
+          } catch (e) {
+            return dataUrl;
+          }
+        };
+        window.compressImage.__mediaDbHooked = true;
+      }
+
+      // 6) 화면의 모든 <img src="cozymedia:...">를 자동으로 실제 이미지로 치환
+      function hydrateImgElement(img) {
+        if (!img || img.tagName !== 'IMG') return;
+        const rawSrc = img.getAttribute('src') || '';
+        if (!rawSrc.startsWith(MEDIA_PREFIX)) return;
+
+        if (memoryUrlCache.has(rawSrc)) {
+          img.src = memoryUrlCache.get(rawSrc);
+          return;
+        }
+
+        img.setAttribute('data-cozy-media-token', rawSrc);
+        resolveMediaTokenToBlobUrl(rawSrc).then((blobUrl) => {
+          if (blobUrl && img.getAttribute('data-cozy-media-token') === rawSrc) {
+            img.src = blobUrl;
+          }
+        });
+      }
+
+      function scanAndHydrateImages(root = document.body) {
+        if (!root) return;
+        if (root.tagName === 'IMG') {
+          hydrateImgElement(root);
+          return;
+        }
+        root.querySelectorAll?.('img[src^="cozymedia:"]').forEach(hydrateImgElement);
+      }
+
+      const imgObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          if (m.type === 'attributes' && m.attributeName === 'src') {
+            hydrateImgElement(m.target);
+          } else if (m.type === 'childList') {
+            m.addedNodes.forEach((node) => {
+              if (node.nodeType === 1) scanAndHydrateImages(node);
+            });
+          }
+        }
+      });
+
+      // 7) 기존 localStorage에 들어있던 무거운 사진들을 자동으로 IndexedDB + Drive로 이사
+      async function migrateLegacyBase64ImagesInState() {
+        if (typeof state === 'undefined' || !state) return;
+        let migratedCount = 0;
+
+        async function convertValue(val) {
+          if (typeof val === 'string' && val.startsWith('data:image/') && val.length > 25000) {
+            try {
+              const blob = dataUrlToBlob(val);
+              const mediaId = 'mig_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+              const token = MEDIA_PREFIX + mediaId;
+              await idbPutImage({ id: mediaId, blob, driveId: null, synced: false, createdAt: Date.now() });
+              memoryUrlCache.set(token, URL.createObjectURL(blob));
+              migratedCount += 1;
+              return token;
+            } catch (e) {
+              return val;
+            }
+          }
+          if (Array.isArray(val)) {
+            for (let i = 0; i < val.length; i++) {
+              val[i] = await convertValue(val[i]);
+            }
+          } else if (val && typeof val === 'object') {
+            for (const k of Object.keys(val)) {
+              if (k === 'profile') continue; // 프로필 사진 제외
+              val[k] = await convertValue(val[k]);
+            }
+          }
+          return val;
+        }
+
+        await convertValue(state);
+        if (migratedCount > 0) {
+          if (typeof saveState === 'function') saveState();
+          flushUnsyncedMediaToDrive();
+        }
+      }
+
+      // 구글 드라이브 백업/복원 시 미동기화 사진도 함께 동기화
+      const origSyncUpload = window.syncUploadStateToGoogleDrive;
+      if (typeof origSyncUpload === 'function' && !origSyncUpload.__mediaHooked) {
+        window.syncUploadStateToGoogleDrive = async function () {
+          await flushUnsyncedMediaToDrive();
+          return origSyncUpload.apply(this, arguments);
+        };
+        window.syncUploadStateToGoogleDrive.__mediaHooked = true;
+      }
+
+      const origSyncDownload = window.syncDownloadStateFromGoogleDrive;
+      if (typeof origSyncDownload === 'function' && !origSyncDownload.__mediaHooked) {
+        window.syncDownloadStateFromGoogleDrive = async function () {
+          const ret = await origSyncDownload.apply(this, arguments);
+          setTimeout(() => scanAndHydrateImages(document.body), 120);
+          return ret;
+        };
+        window.syncDownloadStateFromGoogleDrive.__mediaHooked = true;
+      }
+
+      function bootMediaPatch() {
+        if (document.body) {
+          imgObserver.observe(document.body, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['src']
+          });
+          scanAndHydrateImages(document.body);
+        }
+        setTimeout(() => {
+          migrateLegacyBase64ImagesInState();
+          flushUnsyncedMediaToDrive();
+        }, 1200);
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bootMediaPatch);
+      } else {
+        bootMediaPatch();
+      }
+    })();
+
   </script>
 </body>
 </html>
