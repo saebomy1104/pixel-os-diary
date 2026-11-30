@@ -28513,22 +28513,52 @@
       }
     })();
 
-// ==================== [안전 패치] 드라이브 덮어쓰기 버튼 숨김 & 이중 경고창 ====================
+// ==================== [안전 패치] 드라이브 덮어쓰기 버튼 접기/펼치기 & 이중 경고창 ====================
     (function applyCloudConflictSafetyPatch() {
-      function hideDangerousPushButton() {
+      function foldDangerousPushButton() {
         const modalBody = document.getElementById('profile-account-modal-body');
-        if (!modalBody) return;
+        if (!modalBody || document.getElementById('cloud-push-fold-wrap')) return;
+
         const pushBtn = modalBody.querySelector(`button[onclick*="resolveGoogleCloudConflict('push')"]`);
-        if (pushBtn) {
-          pushBtn.style.display = 'none';
-        }
+        if (!pushBtn) return;
+
+        const btnRow = pushBtn.parentElement;
+        const bannerBox = btnRow ? btnRow.parentElement : null;
+        if (!bannerBox) return;
+
+        // 버튼을 접이식(details) 영역 안으로 이동
+        const foldWrap = document.createElement('details');
+        foldWrap.id = 'cloud-push-fold-wrap';
+        foldWrap.className = 'pt-1.5 text-[11px]';
+        foldWrap.style.borderTop = '1px dashed var(--border-soft)';
+
+        const summary = document.createElement('summary');
+        summary.className = 'cursor-pointer select-none font-semibold opacity-75 hover:opacity-100';
+        summary.style.color = 'var(--ink-mid)';
+        summary.textContent = '고급 옵션 · 현재 기기 기록으로 덮어쓰기 (주의)';
+
+        const innerBox = document.createElement('div');
+        innerBox.className = 'mt-2 space-y-2';
+
+        const warnText = document.createElement('p');
+        warnText.className = 'text-[10.5px] leading-snug text-rose-600';
+        warnText.textContent = '※ 아래 버튼을 누르면 기존 구글 드라이브 백업이 현재 기기 내용으로 덮어씌워집니다.';
+
+        pushBtn.className = 'w-full py-2 px-3 rounded-xl cozy-btn text-xs font-semibold text-rose-600';
+
+        innerBox.appendChild(warnText);
+        innerBox.appendChild(pushBtn);
+        foldWrap.appendChild(summary);
+        foldWrap.appendChild(innerBox);
+
+        bannerBox.appendChild(foldWrap);
       }
 
       const origRenderProfileModal = window.renderProfileModal;
       if (typeof origRenderProfileModal === 'function' && !origRenderProfileModal.__safePushHooked) {
         window.renderProfileModal = function () {
           const ret = origRenderProfileModal.apply(this, arguments);
-          hideDangerousPushButton();
+          foldDangerousPushButton();
           return ret;
         };
         window.renderProfileModal.__safePushHooked = true;
@@ -28552,9 +28582,9 @@
       }
 
       if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', hideDangerousPushButton);
+        document.addEventListener('DOMContentLoaded', foldDangerousPushButton);
       } else {
-        hideDangerousPushButton();
+        foldDangerousPushButton();
       }
     })();
 
