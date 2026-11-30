@@ -26371,6 +26371,167 @@
       }
     })();
 
+// ==================== [PWA 패치] 구매자 프로필 아이콘 연동 앱 설치 지원 ====================
+    (function applyDynamicProfilePwaIcon() {
+      function drawFallbackPixelIcon(canvas) {
+        const size = canvas.width;
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = false;
+        ctx.fillStyle = '#FAF6F0';
+        ctx.fillRect(0, 0, size, size);
+
+        const u = size / 16;
+        ctx.fillStyle = '#F2EAE0';
+        ctx.fillRect(0, 0, size, u * 3);
+        ctx.fillStyle = '#D9826C';
+        ctx.fillRect(u * 12.5, u * 0.9, u * 1.4, u * 1.2);
+
+        ctx.fillStyle = '#FAD2DF';
+        ctx.fillRect(u * 3.5, u * 4.5, u * 9, u * 9.5);
+        ctx.fillStyle = '#E39BB0';
+        ctx.fillRect(u * 3.5, u * 4.5, u * 1.6, u * 9.5);
+
+        ctx.fillStyle = '#D9826C';
+        ctx.fillRect(u * 7.2, u * 7.2, u * 2.8, u * 2.4);
+        ctx.fillStyle = '#FFE169';
+        ctx.fillRect(u * 8.0, u * 7.8, u * 1.2, u * 1.2);
+      }
+
+      function renderSquareIconDataUrl(src, size) {
+        return new Promise((resolve) => {
+          const canvas = document.createElement('canvas');
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return resolve('');
+
+          if (!src) {
+            drawFallbackPixelIcon(canvas);
+            return resolve(canvas.toDataURL('image/png'));
+          }
+
+          const img = new Image();
+          img.crossOrigin = 'anonymous';
+          img.onload = () => {
+            try {
+              ctx.fillStyle = '#FAF6F0';
+              ctx.fillRect(0, 0, size, size);
+              const side = Math.min(img.width, img.height);
+              const sx = Math.max(0, (img.width - side) / 2);
+              const sy = Math.max(0, (img.height - side) / 2);
+              ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+              resolve(canvas.toDataURL('image/png'));
+            } catch (e) {
+              drawFallbackPixelIcon(canvas);
+              resolve(canvas.toDataURL('image/png'));
+            }
+          };
+          img.onerror = () => {
+            drawFallbackPixelIcon(canvas);
+            resolve(canvas.toDataURL('image/png'));
+          };
+          img.src = src;
+        });
+      }
+
+      function getCurrentProfileIconSource() {
+        const p = typeof state !== 'undefined' && state?.profile ? state.profile : null;
+        if (!p || !p.loggedIn) return '';
+        return (p.avatar || p.googlePicture || '').trim();
+      }
+
+      async function syncPwaManifestWithProfile() {
+        const head = document.head;
+        if (!head) return;
+
+        const appName = (typeof getAppDisplayName === 'function' && getAppDisplayName('diary')) || 'Pixel OS Diary';
+        const themeColor = getComputedStyle(document.documentElement).getPropertyValue('--paper-bg').trim() || '#FAF6F0';
+        const profileSrc = getCurrentProfileIconSource();
+
+        const [icon192, icon512] = await Promise.all([
+          renderSquareIconDataUrl(profileSrc, 192),
+          renderSquareIconDataUrl(profileSrc, 512)
+        ]);
+
+        const metaSpecs = [
+          { name: 'mobile-web-app-capable', content: 'yes' },
+          { name: 'apple-mobile-web-app-capable', content: 'yes' },
+          { name: 'apple-mobile-web-app-status-bar-style', content: 'default' },
+          { name: 'apple-mobile-web-app-title', content: appName },
+          { name: 'theme-color', content: themeColor }
+        ];
+
+        metaSpecs.forEach(({ name, content }) => {
+          let m = head.querySelector(`meta[name="${name}"]`);
+          if (!m) {
+            m = document.createElement('meta');
+            m.name = name;
+            head.appendChild(m);
+          }
+          m.content = content;
+        });
+
+        if (icon192) {
+          let appleIcon = head.querySelector('link[rel="apple-touch-icon"]');
+          if (!appleIcon) {
+            appleIcon = document.createElement('link');
+            appleIcon.rel = 'apple-touch-icon';
+            head.appendChild(appleIcon);
+          }
+          appleIcon.href = icon192;
+        }
+
+        const manifestObj = {
+          name: appName,
+          short_name: appName,
+          description: '개인 구글 드라이브 연동 픽셀 데스크톱 OS 다이어리',
+          start_url: './',
+          scope: './',
+          display: 'standalone',
+          orientation: 'any',
+          background_color: '#F6EFE4',
+          theme_color: themeColor,
+          icons: [
+            ...(icon192 ? [{ src: icon192, sizes: '192x192', type: 'image/png', purpose: 'any maskable' }] : []),
+            ...(icon512 ? [{ src: icon512, sizes: '512x512', type: 'image/png', purpose: 'any maskable' }] : [])
+          ]
+        };
+
+        try {
+          const blob = new Blob([JSON.stringify(manifestObj)], { type: 'application/manifest+json' });
+          const manifestUrl = URL.createObjectURL(blob);
+          let linkEl = head.querySelector('link[rel="manifest"]');
+          if (!linkEl) {
+            linkEl = document.createElement('link');
+            linkEl.rel = 'manifest';
+            head.appendChild(linkEl);
+          }
+          const prevHref = linkEl.getAttribute('data-blob-url');
+          if (prevHref) URL.revokeObjectURL(prevHref);
+          linkEl.href = manifestUrl;
+          linkEl.setAttribute('data-blob-url', manifestUrl);
+        } catch (e) {}
+      }
+
+      // 프로필 변경·저장 시마다 PWA 아이콘·이름도 함께 갱신
+      const origSaveState = window.saveState;
+      if (typeof origSaveState === 'function' && !origSaveState.__pwaIconHooked) {
+        window.saveState = function () {
+          const ret = origSaveState.apply(this, arguments);
+          syncPwaManifestWithProfile();
+          return ret;
+        };
+        window.saveState.__pwaIconHooked = true;
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', syncPwaManifestWithProfile);
+      } else {
+        syncPwaManifestWithProfile();
+      }
+      window.addEventListener('load', syncPwaManifestWithProfile);
+    })();
+
   </script>
 </body>
 </html>
