@@ -26532,6 +26532,1703 @@
       window.addEventListener('load', syncPwaManifestWithProfile);
     })();
 
+// =========================================================================
+    // [올인원 통합 업그레이드 패치]
+    // 1. 먼슬리 일정 시간 지정 · 형광펜 배경 & 작은 사각 시간 박스 · 카테고리 관리 연동
+    // 2. 데일리 일기 삭제 버튼 & 삭제 확인 모달
+    // 3. 구매자 프로필 사진 연동 PWA 독립 창 + 재추가 안내 문구
+    // 4. 바탕화면 자연어 빠른 일정 위젯 + 애매할 때 카테고리 선택창 + 모바일 꾹 눌러 슬롯 스냅
+    // =========================================================================
+
+    // [1 & 2] 일정 시간 · 형광펜 스타일 · 카테고리 연동 · 데일리 일기 삭제 모달
+    (function applyDiaryScheduleAndDeleteUpgrade() {
+      let editingEventId = '';
+      let pendingDeleteDailyKey = '';
+
+      function injectUpgradeStylesAndUI() {
+        if (!document.getElementById('diary-timed-event-style')) {
+          const st = document.createElement('style');
+          st.id = 'diary-timed-event-style';
+          st.textContent = `
+            .timed-event-bar {
+              display: flex !important;
+              align-items: center !important;
+              gap: 4px !important;
+            }
+            .timed-event-time-box {
+              display: inline-flex !important;
+              align-items: center !important;
+              justify-content: center !important;
+              height: 13px !important;
+              line-height: 1 !important;
+              padding: 0 4px !important;
+              font-size: 9px !important;
+              font-weight: 600 !important;
+              letter-spacing: -0.02em !important;
+              color: #2E231D !important;
+              border-radius: 0 !important;
+              border: 1px solid rgba(46, 35, 29, 0.22) !important;
+              flex-shrink: 0 !important;
+            }
+            @media (max-width: 767px) {
+              .timed-event-bar {
+                gap: 2.5px !important;
+              }
+              .timed-event-time-box {
+                height: 11px !important;
+                padding: 0 2.5px !important;
+                font-size: 7.5px !important;
+              }
+            }
+            .timed-event-title-txt {
+              min-width: 0 !important;
+              overflow: hidden !important;
+              text-overflow: clip !important;
+              white-space: nowrap !important;
+            }
+          `;
+          document.head.appendChild(st);
+        }
+
+        const eventCatSelect = document.getElementById('event-cat-select');
+        const eventTitleInput = document.getElementById('event-title-input');
+
+        if (eventTitleInput && !document.getElementById('event-start-time-input')) {
+          const formCard = eventTitleInput.closest('.cozy-sub-card');
+          const formHeader = formCard ? formCard.querySelector('p') : null;
+          if (formHeader) {
+            formHeader.id = 'event-form-mode-title';
+            const headerWrap = document.createElement('div');
+            headerWrap.className = 'flex items-center justify-between gap-2';
+            formHeader.parentNode.insertBefore(headerWrap, formHeader);
+            headerWrap.appendChild(formHeader);
+
+            const cancelEditBtn = document.createElement('button');
+            cancelEditBtn.type = 'button';
+            cancelEditBtn.id = 'event-cancel-edit-btn';
+            cancelEditBtn.className = 'hidden px-2 py-0.5 rounded-lg cozy-btn text-[11px] font-bold';
+            cancelEditBtn.textContent = '새 일정 모드로 전환 ✕';
+            cancelEditBtn.onclick = resetEventFormMode;
+            headerWrap.appendChild(cancelEditBtn);
+          }
+
+          const saveBtn = formCard ? formCard.querySelector('button[onclick*="saveNewEvent"]') : null;
+          if (saveBtn) saveBtn.id = 'event-submit-btn';
+
+          const timeBox = document.createElement('div');
+          timeBox.className = 'grid grid-cols-2 gap-2';
+          timeBox.innerHTML = `
+            <div>
+              <div class="flex items-center justify-between mb-1">
+                <label class="text-[11px] font-bold" style="color: var(--ink-soft);">시작 시간 (선택)</label>
+                <button type="button" onclick="document.getElementById('event-start-time-input').value=''; document.getElementById('event-end-time-input').value='';"
+                        class="text-[10px] underline hover:opacity-75" style="color: var(--ink-soft);">비우기(종일)</button>
+              </div>
+              <input id="event-start-time-input" type="time" class="w-full px-2.5 py-1.5 rounded-lg theme-input text-xs font-bold" />
+            </div>
+            <div>
+              <label class="block text-[11px] font-bold mb-1" style="color: var(--ink-soft);">종료 시간 (선택)</label>
+              <input id="event-end-time-input" type="time" class="w-full px-2.5 py-1.5 rounded-lg theme-input text-xs font-bold" />
+            </div>
+          `;
+          eventTitleInput.insertAdjacentElement('afterend', timeBox);
+        }
+
+        if (eventCatSelect && !document.getElementById('event-open-cat-mgr-btn')) {
+          const catManageBtn = document.createElement('button');
+          catManageBtn.type = 'button';
+          catManageBtn.id = 'event-open-cat-mgr-btn';
+          catManageBtn.className = 'px-2.5 py-1.5 rounded-lg cozy-btn text-xs font-bold shrink-0';
+          catManageBtn.innerHTML = '🏷️ 카테고리 관리';
+          catManageBtn.title = '카테고리 추가 · 이름/색상 수정 · 삭제';
+          catManageBtn.onclick = function () { openCategoryModal(); };
+          eventCatSelect.insertAdjacentElement('afterend', catManageBtn);
+        }
+
+        const catModal = document.getElementById('category-modal');
+        if (catModal) catModal.style.zIndex = '60';
+
+        if (!document.getElementById('daily-delete-confirm-modal')) {
+          const delModal = document.createElement('div');
+          delModal.id = 'daily-delete-confirm-modal';
+          delModal.className = 'hidden fixed inset-0 z-[65] bg-black/40 backdrop-blur-[2px] flex items-center justify-center p-4 select-text';
+          delModal.onclick = function () { closeModal('daily-delete-confirm-modal'); };
+          delModal.innerHTML = `
+            <div class="os-window w-full max-w-sm rounded-2xl p-5 space-y-4" onclick="event.stopPropagation()">
+              <div class="flex items-center justify-between pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
+                <h3 class="text-sm sm:text-base font-bold text-rose-600">🗑️ 데일리 일기 삭제</h3>
+                <button type="button" onclick="closeModal('daily-delete-confirm-modal')" class="text-xs font-bold px-2 py-1 rounded-lg hover:opacity-70">✕</button>
+              </div>
+              <div class="space-y-1.5 text-xs sm:text-sm">
+                <p id="daily-delete-modal-date" class="font-bold" style="color: var(--accent);"></p>
+                <p class="leading-relaxed" style="color: var(--ink-dark);">정말 이 날짜의 일기를 삭제할까요?<br/>작성한 글, 기분, 노래, 위치, 첨부 사진이 모두 지워지며 복구할 수 없습니다.</p>
+              </div>
+              <div class="flex justify-end gap-2 pt-1">
+                <button type="button" onclick="closeModal('daily-delete-confirm-modal')" class="px-4 py-2 rounded-xl cozy-btn text-xs font-bold">취소</button>
+                <button type="button" onclick="confirmDeleteDailyEntry()" class="px-4 py-2 rounded-xl bg-rose-500 hover:bg-rose-600 text-white text-xs font-bold shadow-sm">네, 삭제할게요</button>
+              </div>
+            </div>
+          `;
+          document.body.appendChild(delModal);
+        }
+      }
+
+      function toHighlighterBgColor(hexColor) {
+        if (typeof mixHexColors === 'function') {
+          return mixHexColors(hexColor || '#FCE8E2', '#FFFFFF', 0.34);
+        }
+        return hexColor || '#FCE8E2';
+      }
+
+      function formatEventTimeRange(ev) {
+        if (!ev || !ev.startTime) return '';
+        return ev.endTime ? `${ev.startTime}~${ev.endTime}` : ev.startTime;
+      }
+
+      function refreshEventCategorySelect(preferredId) {
+        const catSel = document.getElementById('event-cat-select');
+        if (!catSel) return;
+        const curVal = preferredId || catSel.value;
+        catSel.innerHTML = (state.categories || []).map(c =>
+          `<option value="${c.id}">${escapeHtml(c.name)}</option>`
+        ).join('');
+        if (curVal && (state.categories || []).some(c => c.id === curVal)) {
+          catSel.value = curVal;
+        }
+      }
+
+      window.resetEventFormMode = function () {
+        editingEventId = '';
+        const modeTitle = document.getElementById('event-form-mode-title');
+        if (modeTitle) modeTitle.textContent = '새 일정 추가';
+        document.getElementById('event-cancel-edit-btn')?.classList.add('hidden');
+        const submitBtn = document.getElementById('event-submit-btn');
+        if (submitBtn) submitBtn.textContent = '일정 저장하기';
+
+        const titleInp = document.getElementById('event-title-input');
+        const startInp = document.getElementById('event-start-time-input');
+        const endInp = document.getElementById('event-end-time-input');
+        const repInp = document.getElementById('event-repeat-input');
+        const dateInp = document.getElementById('event-date-input');
+        if (titleInp) titleInp.value = '';
+        if (startInp) startInp.value = '';
+        if (endInp) endInp.value = '';
+        if (repInp) repInp.checked = false;
+        if (dateInp) dateInp.value = selectedModalDateKey;
+        refreshEventCategorySelect();
+      };
+
+      window.startEditEventItem = function (evId) {
+        injectUpgradeStylesAndUI();
+        const ev = (state.events || []).find(e => e.id === evId);
+        if (!ev) return;
+        editingEventId = ev.id;
+
+        const modeTitle = document.getElementById('event-form-mode-title');
+        if (modeTitle) modeTitle.textContent = '✏️ 선택한 일정 수정';
+        document.getElementById('event-cancel-edit-btn')?.classList.remove('hidden');
+        const submitBtn = document.getElementById('event-submit-btn');
+        if (submitBtn) submitBtn.textContent = '일정 수정 완료';
+
+        const dateInp = document.getElementById('event-date-input');
+        const titleInp = document.getElementById('event-title-input');
+        const startInp = document.getElementById('event-start-time-input');
+        const endInp = document.getElementById('event-end-time-input');
+        const repInp = document.getElementById('event-repeat-input');
+
+        if (dateInp) dateInp.value = ev.date || selectedModalDateKey;
+        if (titleInp) titleInp.value = ev.title || '';
+        if (startInp) startInp.value = ev.startTime || '';
+        if (endInp) endInp.value = ev.endTime || '';
+        if (repInp) repInp.checked = Boolean(ev.repeatYearly);
+        refreshEventCategorySelect(ev.categoryId);
+        titleInp?.focus();
+      };
+
+      function buildCalendarEventBarHTML(ev, extraCls = '') {
+        const cat = getCategory(ev.categoryId);
+        const origColor = cat.color || '#E8D7F1';
+        const hasTime = Boolean(ev.startTime);
+        const timeLabel = ev.startTime || '';
+        const barBg = hasTime ? toHighlighterBgColor(origColor) : origColor;
+        const barCls = hasTime
+          ? `monthly-event-bar timed-event-bar ${extraCls}`.trim()
+          : `monthly-event-bar ${extraCls}`.trim();
+        const fullTooltip = `${timeLabel ? `[${timeLabel}${ev.endTime ? `~${ev.endTime}` : ''}] ` : ''}${ev.rawTitle || ev.title}`;
+
+        if (hasTime) {
+          return `
+            <div class="${barCls}"
+                 style="background-color: ${barBg}; border-left: 2.5px solid ${origColor};"
+                 title="${escapeHtml(fullTooltip)}">
+              <span class="timed-event-time-box" style="background-color: ${origColor};">${escapeHtml(timeLabel)}</span>
+              <span class="timed-event-title-txt">${escapeHtml(ev.rawTitle || ev.title)}</span>
+            </div>
+          `;
+        }
+        return `
+          <div class="${barCls}" style="background-color: ${barBg};" title="${escapeHtml(fullTooltip)}">
+            ${escapeHtml(ev.rawTitle || ev.title)}
+          </div>
+        `;
+      }
+
+      window.getEventsForDate = function (dateKey, yearlyOnly = false) {
+        const [, m, d] = dateKey.split('-');
+        const mdSuffix = `-${m}-${d}`;
+        const matchedList = (state.events || []).filter(ev => {
+          const matched = ev.repeatYearly ? ev.date.endsWith(mdSuffix) : ev.date === dateKey;
+          if (!matched) return false;
+          if (yearlyOnly) {
+            const cat = getCategory(ev.categoryId);
+            return Boolean(cat && cat.showInYearly);
+          }
+          return true;
+        });
+
+        matchedList.sort((a, b) => {
+          const ta = a.startTime || '99:99';
+          const tb = b.startTime || '99:99';
+          if (ta !== tb) return ta.localeCompare(tb);
+          return 0;
+        });
+
+        return matchedList.map(ev => ({ ...ev, rawTitle: ev.title || '' }));
+      };
+
+      const origRenderMonthlyView = window.renderMonthlyView;
+      window.renderMonthlyView = function (container) {
+        origRenderMonthlyView(container);
+        const year = cursorDate.getFullYear();
+        const month = cursorDate.getMonth();
+        const daysInMonth = new Date(year, month + 1, 0).getDate();
+
+        container.querySelectorAll('.diary-monthly-cell').forEach(cell => {
+          const numSpan = cell.querySelector('span.rounded-full');
+          const dayNum = Number((numSpan?.textContent || '').trim());
+          if (!dayNum || dayNum < 1 || dayNum > daysInMonth) return;
+          const dk = `${year}-${String(month + 1).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+          const evs = getEventsForDate(dk, false);
+          const barContainer = cell.querySelector('.flex.flex-col.gap-\\[1\\.5px\\]');
+          if (barContainer) {
+            barContainer.innerHTML = evs.slice(0, 4).map(ev => buildCalendarEventBarHTML(ev, 'diary-event-bar')).join('');
+          }
+        });
+      };
+
+      const origBuildMiniCalWidgetHTML = window.buildMiniCalWidgetHTML;
+      window.buildMiniCalWidgetHTML = function (pos) {
+        const html = origBuildMiniCalWidgetHTML(pos);
+        const temp = document.createElement('div');
+        temp.innerHTML = html;
+        const y = widgetMiniCalDate.getFullYear();
+        const m = widgetMiniCalDate.getMonth();
+        const daysInMonth = new Date(y, m + 1, 0).getDate();
+
+        temp.querySelectorAll('.minical-day-cell').forEach(cell => {
+          const numSpan = cell.querySelector('span.rounded-full');
+          const dayNum = Number((numSpan?.textContent || '').trim());
+          if (!dayNum || dayNum < 1 || dayNum > daysInMonth) return;
+          const dk = `${y}-${String(m + 1).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+          const evs = getEventsForDate(dk, false);
+          const maxVisible = Number(pos?.hPx) > 420 ? 5 : 3;
+          const barContainer = cell.querySelector('.flex.flex-col.gap-\\[1\\.5px\\]');
+          if (barContainer) {
+            barContainer.innerHTML = evs.slice(0, maxVisible).map(ev => buildCalendarEventBarHTML(ev, 'minical-event-bar')).join('');
+          }
+        });
+        return temp.innerHTML;
+      };
+
+      const origAddCategory = window.addCategory;
+      window.addCategory = function () {
+        origAddCategory();
+        const newest = state.categories[state.categories.length - 1];
+        refreshEventCategorySelect(newest?.id);
+        renderEventModalList();
+      };
+
+      const origUpdateCategoryName = window.updateCategoryName;
+      window.updateCategoryName = function (id, name) {
+        origUpdateCategoryName(id, name);
+        refreshEventCategorySelect();
+        renderEventModalList();
+      };
+
+      const origUpdateCategoryColor = window.updateCategoryColor;
+      window.updateCategoryColor = function (id, color) {
+        origUpdateCategoryColor(id, color);
+        renderEventModalList();
+      };
+
+      window.deleteCategory = function (id) {
+        if ((state.categories || []).length <= 1) {
+          return showToast('최소 1개의 카테고리는 남겨두어야 합니다.');
+        }
+        const fallbackCat = state.categories.find(c => c.id !== id);
+        state.categories = state.categories.filter(c => c.id !== id);
+        if (fallbackCat) {
+          (state.events || []).forEach(ev => {
+            if (ev.categoryId === id) ev.categoryId = fallbackCat.id;
+          });
+        }
+        saveState();
+        renderCategoryModalList();
+        refreshEventCategorySelect();
+        renderEventModalList();
+        if (winState.diary.open) renderDiary();
+        renderDesktopWidgets();
+        showToast('카테고리가 삭제되었습니다.');
+      };
+
+      window.openEventModal = function (dateKey) {
+        injectUpgradeStylesAndUI();
+        selectedModalDateKey = dateKey || formatDateKey(TODAY);
+        const d = parseDateKey(selectedModalDateKey);
+        const korDays = ['일', '월', '화', '수', '목', '금', '토'];
+        document.getElementById('event-modal-date-title').textContent = `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 (${korDays[d.getDay()]})`;
+
+        resetEventFormMode();
+        renderEventModalList();
+        document.getElementById('event-modal').classList.remove('hidden');
+        setTimeout(() => document.getElementById('event-title-input')?.focus(), 40);
+      };
+
+      window.renderEventModalList = function () {
+        const box = document.getElementById('event-modal-list');
+        if (!box) return;
+        const evs = getEventsForDate(selectedModalDateKey, false);
+        if (evs.length === 0) {
+          box.innerHTML = `<p class="text-xs py-3 text-center" style="color: var(--ink-soft);">등록된 일정이 없습니다. 아래에서 시간과 카테고리를 골라 추가해 보세요.</p>`;
+          return;
+        }
+        box.innerHTML = evs.map(ev => {
+          const cat = getCategory(ev.categoryId);
+          const timeRange = formatEventTimeRange(ev);
+          return `
+            <div class="p-2.5 rounded-xl cozy-card flex items-center justify-between gap-2 text-xs">
+              <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold text-[#2E231D] shrink-0" style="background-color: ${cat.color};">
+                  ${escapeHtml(cat.name)}
+                </span>
+                ${timeRange ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold tabular-nums text-[#2E231D] shrink-0" style="background-color: ${cat.color};">${escapeHtml(timeRange)}</span>` : ''}
+                <span class="font-bold break-all">${escapeHtml(ev.rawTitle || ev.title)}</span>
+                ${ev.repeatYearly ? `<span class="text-[10px] px-1.5 py-0.5 rounded cozy-sub-card shrink-0">매년</span>` : ''}
+              </div>
+              <div class="flex items-center gap-1 shrink-0">
+                <button type="button" onclick="startEditEventItem('${ev.id}')" class="px-1.5 py-0.5 rounded cozy-btn text-[11px] font-bold">수정</button>
+                <button type="button" onclick="deleteEventItem('${ev.id}')" class="text-red-400 hover:text-red-600 px-1.5 font-bold">삭제</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+      };
+
+      window.saveNewEvent = function () {
+        injectUpgradeStylesAndUI();
+        const titleInp = document.getElementById('event-title-input');
+        const dateInp = document.getElementById('event-date-input');
+        const startInp = document.getElementById('event-start-time-input');
+        const endInp = document.getElementById('event-end-time-input');
+        const catSel = document.getElementById('event-cat-select');
+        const repInp = document.getElementById('event-repeat-input');
+
+        const title = (titleInp?.value || '').trim();
+        const dateVal = (dateInp?.value || selectedModalDateKey || formatDateKey(TODAY)).trim();
+        const startTime = (startInp?.value || '').trim();
+        const endTime = (endInp?.value || '').trim();
+
+        if (!title) return showToast('일정 내용을 입력해 주세요.');
+        if (!startTime && endTime) return showToast('종료 시간을 지정하려면 시작 시간도 함께 선택해 주세요.');
+        if (startTime && endTime && endTime < startTime) {
+          return showToast('종료 시간은 시작 시간보다 빠를 수 없습니다.');
+        }
+
+        selectedModalDateKey = dateVal;
+        const d = parseDateKey(selectedModalDateKey);
+        const korDays = ['일', '월', '화', '수', '목', '금', '토'];
+        document.getElementById('event-modal-date-title').textContent = `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 (${korDays[d.getDay()]})`;
+
+        const categoryId = catSel?.value || (state.categories[0]?.id || 'cat_life');
+        const repeatYearly = Boolean(repInp?.checked);
+
+        if (editingEventId) {
+          const target = (state.events || []).find(e => e.id === editingEventId);
+          if (target) {
+            target.date = dateVal;
+            target.title = title;
+            target.startTime = startTime;
+            target.endTime = endTime;
+            target.categoryId = categoryId;
+            target.repeatYearly = repeatYearly;
+          }
+          resetEventFormMode();
+          showToast('일정이 수정되었습니다!');
+        } else {
+          state.events.push({
+            id: 'ev_' + Date.now(),
+            date: dateVal,
+            title,
+            startTime,
+            endTime,
+            categoryId,
+            repeatYearly
+          });
+          resetEventFormMode();
+          showToast('일정이 저장되었습니다!');
+        }
+
+        saveState();
+        renderEventModalList();
+        if (winState.diary.open) renderDiary();
+        renderDesktopWidgets();
+      };
+
+      const origDeleteEventItem = window.deleteEventItem;
+      window.deleteEventItem = function (id) {
+        if (editingEventId === id) resetEventFormMode();
+        origDeleteEventItem(id);
+      };
+
+      function hasAnyDailyContent(dateKey) {
+        const entry = state.daily?.[dateKey];
+        if (!entry) return false;
+        return Boolean(
+          (entry.text && entry.text.trim()) ||
+          (entry.song && entry.song.trim()) ||
+          entry.mood ||
+          entry.location ||
+          (Array.isArray(entry.photos) && entry.photos.length > 0)
+        );
+      }
+
+      window.openDeleteDailyModal = function (dateKey) {
+        injectUpgradeStylesAndUI();
+        const targetKey = dateKey || formatDateKey(cursorDate);
+        if (!hasAnyDailyContent(targetKey)) {
+          return showToast('아직 삭제할 일기 내용이 없습니다.');
+        }
+        pendingDeleteDailyKey = targetKey;
+        const d = parseDateKey(targetKey);
+        const korDays = ['일', '월', '화', '수', '목', '금', '토'];
+        const dateEl = document.getElementById('daily-delete-modal-date');
+        if (dateEl) {
+          dateEl.textContent = `📅 ${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 (${korDays[d.getDay()]}) 일기`;
+        }
+        document.getElementById('daily-delete-confirm-modal')?.classList.remove('hidden');
+      };
+
+      window.confirmDeleteDailyEntry = function () {
+        if (!pendingDeleteDailyKey) return;
+        delete state.daily[pendingDeleteDailyKey];
+        pendingDeleteDailyKey = '';
+        dailyEditMode = false;
+        closeModal('daily-delete-confirm-modal');
+        saveState();
+        if (winState.diary.open) renderDiary();
+        renderDesktopWidgets();
+        showToast('데일리 일기가 깨끗하게 삭제되었습니다.');
+      };
+
+      const origRenderDailyView = window.renderDailyView;
+      window.renderDailyView = function (container) {
+        origRenderDailyView(container);
+        injectUpgradeStylesAndUI();
+
+        const key = formatDateKey(cursorDate);
+        const hasContent = hasAnyDailyContent(key);
+
+        const editBtn = container.querySelector('button[onclick*="dailyEditMode = true"]');
+        if (editBtn && !container.querySelector('[data-daily-del-btn]')) {
+          const btnGroup = document.createElement('div');
+          btnGroup.className = 'flex items-center gap-1.5';
+          editBtn.parentNode.insertBefore(btnGroup, editBtn);
+          btnGroup.appendChild(editBtn);
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.setAttribute('data-daily-del-btn', '1');
+          delBtn.className = 'px-3 py-1.5 rounded-xl cozy-btn text-xs font-bold text-rose-500 hover:bg-rose-50';
+          delBtn.textContent = '🗑️ 일기 삭제';
+          delBtn.onclick = function () { openDeleteDailyModal(key); };
+          btnGroup.appendChild(delBtn);
+        }
+
+        const finishBtn = container.querySelector('button[onclick*="finishDailyEdit"]');
+        if (finishBtn && hasContent && !container.querySelector('[data-daily-del-btn]')) {
+          const btnGroup = document.createElement('div');
+          btnGroup.className = 'flex items-center gap-1.5';
+          finishBtn.parentNode.insertBefore(btnGroup, finishBtn);
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.setAttribute('data-daily-del-btn', '1');
+          delBtn.className = 'px-3 py-2 rounded-xl cozy-btn text-xs sm:text-sm font-bold text-rose-500 hover:bg-rose-50';
+          delBtn.textContent = '🗑️ 일기 삭제';
+          delBtn.onclick = function () { openDeleteDailyModal(key); };
+
+          btnGroup.appendChild(delBtn);
+          btnGroup.appendChild(finishBtn);
+        }
+      };
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', injectUpgradeStylesAndUI);
+      } else {
+        injectUpgradeStylesAndUI();
+      }
+    })();
+
+    // [3] 구매자 프로필 아이콘 연동 PWA + 재추가 안내 문구
+    (function applyDynamicProfilePwaIconWithNotice() {
+      const NOTICE_ID = 'pwa-profile-reinstall-notice';
+
+      function drawFallbackPixelIcon(canvas) {
+        const size = canvas.width;
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = false;
+        ctx.fillStyle = '#FAF6F0';
+        ctx.fillRect(0, 0, size, size);
+
+        const u = size / 16;
+        ctx.fillStyle = '#F2EAE0';
+        ctx.fillRect(0, 0, size, u * 3);
+        ctx.fillStyle = '#D9826C';
+        ctx.fillRect(u * 12.5, u * 0.9, u * 1.4, u * 1.2);
+
+        ctx.fillStyle = '#FAD2DF';
+        ctx.fillRect(u * 3.5, u * 4.5, u * 9, u * 9.5);
+        ctx.fillStyle = '#E39BB0';
+        ctx.fillRect(u * 3.5, u * 4.5, u * 1.6, u * 9.5);
+
+        ctx.fillStyle = '#D9826C';
+        ctx.fillRect(u * 7.2, u * 7.2, u * 2.8, u * 2.4);
+        ctx.fillStyle = '#FFE169';
+        ctx.fillRect(u * 8.0, u * 7.8, u * 1.2, u * 1.2);
+      }
+
+      function renderSquareIconDataUrl(src, size) {
+        return new Promise((resolve) => {
+          const canvas = document.createElement('canvas');
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return resolve('');
+
+          if (!src) {
+            drawFallbackPixelIcon(canvas);
+            return resolve(canvas.toDataURL('image/png'));
+          }
+
+          const img = new Image();
+          img.crossOrigin = 'anonymous';
+          img.onload = () => {
+            try {
+              ctx.fillStyle = '#FAF6F0';
+              ctx.fillRect(0, 0, size, size);
+              const side = Math.min(img.width, img.height);
+              const sx = Math.max(0, (img.width - side) / 2);
+              const sy = Math.max(0, (img.height - side) / 2);
+              ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+              resolve(canvas.toDataURL('image/png'));
+            } catch (e) {
+              drawFallbackPixelIcon(canvas);
+              resolve(canvas.toDataURL('image/png'));
+            }
+          };
+          img.onerror = () => {
+            drawFallbackPixelIcon(canvas);
+            resolve(canvas.toDataURL('image/png'));
+          };
+          img.src = src;
+        });
+      }
+
+      function getCurrentProfileIconSource() {
+        const p = typeof state !== 'undefined' && state?.profile ? state.profile : null;
+        if (!p || !p.loggedIn) return '';
+        return (p.avatar || p.googlePicture || '').trim();
+      }
+
+      function injectProfileAppIconNotice() {
+        const modalBody = document.getElementById('profile-account-modal-body');
+        if (!modalBody || document.getElementById(NOTICE_ID)) return;
+
+        const avatarBox = document.getElementById('profile-modal-avatar-box');
+        const profileCard = avatarBox ? avatarBox.closest('.cozy-card') : null;
+        if (!profileCard) return;
+
+        const notice = document.createElement('div');
+        notice.id = NOTICE_ID;
+        notice.className = 'p-2.5 rounded-xl cozy-sub-card text-[11px] leading-relaxed';
+        notice.style.color = 'var(--ink-mid)';
+        notice.innerHTML =
+          '📱 <b>앱 아이콘 반영 안내:</b> 프로필 사진을 바꾼 뒤에는 기존 홈 화면·앱 아이콘을 삭제하고, 브라우저에서 다시 <b>[홈 화면에 추가]</b> 또는 <b>[앱 설치]</b>를 눌러야 새 아이콘으로 표시됩니다.';
+
+        profileCard.appendChild(notice);
+      }
+
+      async function syncPwaManifestWithProfile() {
+        const head = document.head;
+        if (!head) return;
+
+        const appName = (typeof getAppDisplayName === 'function' && getAppDisplayName('diary')) || 'Pixel OS Diary';
+        const themeColor = getComputedStyle(document.documentElement).getPropertyValue('--paper-bg').trim() || '#FAF6F0';
+        const profileSrc = getCurrentProfileIconSource();
+
+        const [icon192, icon512] = await Promise.all([
+          renderSquareIconDataUrl(profileSrc, 192),
+          renderSquareIconDataUrl(profileSrc, 512)
+        ]);
+
+        const metaSpecs = [
+          { name: 'mobile-web-app-capable', content: 'yes' },
+          { name: 'apple-mobile-web-app-capable', content: 'yes' },
+          { name: 'apple-mobile-web-app-status-bar-style', content: 'default' },
+          { name: 'apple-mobile-web-app-title', content: appName },
+          { name: 'theme-color', content: themeColor }
+        ];
+
+        metaSpecs.forEach(({ name, content }) => {
+          let m = head.querySelector(`meta[name="${name}"]`);
+          if (!m) {
+            m = document.createElement('meta');
+            m.name = name;
+            head.appendChild(m);
+          }
+          m.content = content;
+        });
+
+        if (icon192) {
+          let appleIcon = head.querySelector('link[rel="apple-touch-icon"]');
+          if (!appleIcon) {
+            appleIcon = document.createElement('link');
+            appleIcon.rel = 'apple-touch-icon';
+            head.appendChild(appleIcon);
+          }
+          appleIcon.href = icon192;
+        }
+
+        const manifestObj = {
+          name: appName,
+          short_name: appName,
+          description: '개인 구글 드라이브 연동 픽셀 데스크톱 OS 다이어리',
+          start_url: './',
+          scope: './',
+          display: 'standalone',
+          orientation: 'any',
+          background_color: '#F6EFE4',
+          theme_color: themeColor,
+          icons: [
+            ...(icon192 ? [{ src: icon192, sizes: '192x192', type: 'image/png', purpose: 'any maskable' }] : []),
+            ...(icon512 ? [{ src: icon512, sizes: '512x512', type: 'image/png', purpose: 'any maskable' }] : [])
+          ]
+        };
+
+        try {
+          const blob = new Blob([JSON.stringify(manifestObj)], { type: 'application/manifest+json' });
+          const manifestUrl = URL.createObjectURL(blob);
+          let linkEl = head.querySelector('link[rel="manifest"]');
+          if (!linkEl) {
+            linkEl = document.createElement('link');
+            linkEl.rel = 'manifest';
+            head.appendChild(linkEl);
+          }
+          const prevHref = linkEl.getAttribute('data-blob-url');
+          if (prevHref) URL.revokeObjectURL(prevHref);
+          linkEl.href = manifestUrl;
+          linkEl.setAttribute('data-blob-url', manifestUrl);
+        } catch (e) {}
+      }
+
+      const origRenderProfileModal = window.renderProfileModal;
+      if (typeof origRenderProfileModal === 'function' && !origRenderProfileModal.__pwaNoticeHooked) {
+        window.renderProfileModal = function () {
+          const ret = origRenderProfileModal.apply(this, arguments);
+          injectProfileAppIconNotice();
+          return ret;
+        };
+        window.renderProfileModal.__pwaNoticeHooked = true;
+      }
+
+      const origSaveState = window.saveState;
+      if (typeof origSaveState === 'function' && !origSaveState.__pwaIconHooked) {
+        window.saveState = function () {
+          const ret = origSaveState.apply(this, arguments);
+          syncPwaManifestWithProfile();
+          return ret;
+        };
+        window.saveState.__pwaIconHooked = true;
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => {
+          syncPwaManifestWithProfile();
+          injectProfileAppIconNotice();
+        });
+      } else {
+        syncPwaManifestWithProfile();
+        injectProfileAppIconNotice();
+      }
+      window.addEventListener('load', syncPwaManifestWithProfile);
+    })();
+
+// [4 & 5] 심플 1줄 바탕화면 빠른 일정 위젯 + 애매할 때 카테고리 선택 + 모바일 꾹 눌러 슬롯 스냅
+    (function applyDesktopQuickEventWidgetAndMobileSnap() {
+      const WIDGET_ID = 'quick-event';
+      const DOM_ID = 'desk-widget-quick-event';
+      const STORAGE_EXTRA_KEY = 'cozy_quick_event_widget_v1';
+
+      let pendingAmbiguousDraft = null;
+
+      if (!document.getElementById('quick-event-mobile-snap-style')) {
+        const st = document.createElement('style');
+        st.id = 'quick-event-mobile-snap-style';
+        st.textContent = `
+          @media (max-width: 767px) {
+            #${DOM_ID} {
+              grid-column: 1 / -1 !important;
+              width: 100% !important;
+            }
+            body > #${DOM_ID}.mobile-drag-ghost {
+              position: fixed !important;
+              left: var(--ghost-left) !important;
+              top: var(--ghost-top) !important;
+              width: var(--ghost-w) !important;
+              height: var(--ghost-h) !important;
+              max-width: none !important;
+              max-height: none !important;
+              min-height: 0 !important;
+              margin: 0 !important;
+              z-index: 9999 !important;
+              pointer-events: none !important;
+              touch-action: none !important;
+              opacity: 0.96 !important;
+              box-shadow: 0 18px 38px rgba(45, 32, 22, 0.25) !important;
+              will-change: transform;
+            }
+          }
+        `;
+        document.head.appendChild(st);
+      }
+
+      function loadExtraWidgetConfig() {
+        const def = { enabled: true, xPct: 55.0, yPct: 81.5 };
+        try {
+          const stCfg = state?.desktop?.widgets?.[WIDGET_ID];
+          const raw = localStorage.getItem(STORAGE_EXTRA_KEY);
+          const parsed = raw ? JSON.parse(raw) : {};
+          return {
+            enabled: typeof stCfg?.enabled === 'boolean'
+              ? stCfg.enabled
+              : (typeof parsed.enabled === 'boolean' ? parsed.enabled : def.enabled),
+            xPct: typeof stCfg?.xPct === 'number' ? stCfg.xPct : (typeof parsed.xPct === 'number' ? parsed.xPct : def.xPct),
+            yPct: typeof stCfg?.yPct === 'number' ? stCfg.yPct : (typeof parsed.yPct === 'number' ? parsed.yPct : def.yPct)
+          };
+        } catch (e) {
+          return def;
+        }
+      }
+
+      let quickWidgetCfg = loadExtraWidgetConfig();
+
+      function saveExtraWidgetConfig() {
+        try {
+          localStorage.setItem(STORAGE_EXTRA_KEY, JSON.stringify(quickWidgetCfg));
+        } catch (e) {}
+        if (typeof state !== 'undefined' && state?.desktop?.widgets) {
+          state.desktop.widgets[WIDGET_ID] = {
+            ...(state.desktop.widgets[WIDGET_ID] || {}),
+            enabled: Boolean(quickWidgetCfg.enabled),
+            xPct: quickWidgetCfg.xPct,
+            yPct: quickWidgetCfg.yPct
+          };
+        }
+        if (typeof saveState === 'function') saveState();
+      }
+
+      function analyzeCategoryMatch(text, categories) {
+        const list = Array.isArray(categories) && categories.length > 0
+          ? categories
+          : [{ id: 'cat_life', name: '일상·할일', color: '#DCF2E0' }];
+
+        const cleanText = String(text || '').toLowerCase();
+        if (!cleanText.trim()) return { category: list[0], confident: false };
+
+        for (const cat of list) {
+          const catName = String(cat.name || '').trim().toLowerCase();
+          if (!catName) continue;
+          const tokens = catName.split(/[·/,\s]+/).map(t => t.trim()).filter(t => t.length >= 2);
+          if (cleanText.includes(catName) || tokens.some(tok => cleanText.includes(tok))) {
+            return { category: cat, confident: true };
+          }
+        }
+
+        const keywordRules = [
+          { words: ['약속', '모임', '만나', '만남', '저녁', '점심', '브런치', '카페', '술', '회식', '데이트'], hints: ['약속', '모임', '만남', '친목', '외식'] },
+          { words: ['수업', '강의', '과제', '시험', '발표', '세미나', '학교', '스터디', '공부', '인강', '자격증'], hints: ['학교', '수업', '공부', '학업', '스터디'] },
+          { words: ['생일', '기념일', '결혼', '여행', '휴가', '명절', '크리스마스', '파티'], hints: ['기념일', '생일', '이벤트', '여행'] },
+          { words: ['병원', '치과', '약국', '검진', '운동', '헬스', '필라테스', '요가', '산책'], hints: ['건강', '병원', '운동'] },
+          { words: ['알바', '근무', '출근', '퇴근', '회의', '미팅', '업무', '월급', '정산', '이체'], hints: ['업무', '알바', '일', '재테크', '가계부'] }
+        ];
+
+        for (const rule of keywordRules) {
+          if (rule.words.some(w => cleanText.includes(w))) {
+            const matchedCat = list.find(cat => {
+              const cn = String(cat.name || '').toLowerCase();
+              return rule.hints.some(h => cn.includes(h));
+            });
+            if (matchedCat) return { category: matchedCat, confident: true };
+          }
+        }
+
+        const fallbackCat = list.find(cat => /일상|할일|기본|일반/.test(String(cat.name || ''))) || list[0];
+        return { category: fallbackCat, confident: false };
+      }
+
+      function getReferenceYear() {
+        if (typeof cursorDate !== 'undefined' && cursorDate instanceof Date) {
+          return cursorDate.getFullYear();
+        }
+        return new Date().getFullYear();
+      }
+
+      function pad2(n) {
+        return String(n).padStart(2, '0');
+      }
+
+      function parseNaturalScheduleText(rawText) {
+        let working = String(rawText || '').trim();
+        if (!working) return null;
+
+        const baseYear = getReferenceYear();
+        const now = new Date();
+        let year = baseYear;
+        let month = null;
+        let day = null;
+        let dateMatched = false;
+
+        if (/(^|\s)오늘(\s|$)/.test(working)) {
+          year = now.getFullYear();
+          month = now.getMonth() + 1;
+          day = now.getDate();
+          working = working.replace(/(^|\s)오늘(\s|$)/g, ' ');
+          dateMatched = true;
+        } else if (/(^|\s)내일(\s|$)/.test(working)) {
+          const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+          year = d.getFullYear();
+          month = d.getMonth() + 1;
+          day = d.getDate();
+          working = working.replace(/(^|\s)내일(\s|$)/g, ' ');
+          dateMatched = true;
+        } else if (/(^|\s)모레(\s|$)/.test(working)) {
+          const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 2);
+          year = d.getFullYear();
+          month = d.getMonth() + 1;
+          day = d.getDate();
+          working = working.replace(/(^|\s)모레(\s|$)/g, ' ');
+          dateMatched = true;
+        }
+
+        if (!dateMatched) {
+          const ymdMatch = working.match(/(?:(\d{4})\s*년\s*)?(\d{1,2})\s*월\s*(\d{1,2})\s*일/);
+          if (ymdMatch) {
+            if (ymdMatch[1]) year = Number(ymdMatch[1]);
+            month = Number(ymdMatch[2]);
+            day = Number(ymdMatch[3]);
+            working = working.replace(ymdMatch[0], ' ');
+            dateMatched = true;
+          }
+        }
+
+        if (!dateMatched) {
+          const slashMatch = working.match(/(?:(\d{4})[./-])?(\d{1,2})[./](\d{1,2})/);
+          if (slashMatch) {
+            if (slashMatch[1]) year = Number(slashMatch[1]);
+            month = Number(slashMatch[2]);
+            day = Number(slashMatch[3]);
+            working = working.replace(slashMatch[0], ' ');
+            dateMatched = true;
+          }
+        }
+
+        if (!dateMatched) {
+          const dayOnlyMatch = working.match(/(\d{1,2})\s*일/);
+          if (dayOnlyMatch) {
+            month = (typeof cursorDate !== 'undefined' && cursorDate instanceof Date)
+              ? cursorDate.getMonth() + 1
+              : (now.getMonth() + 1);
+            day = Number(dayOnlyMatch[1]);
+            working = working.replace(dayOnlyMatch[0], ' ');
+            dateMatched = true;
+          }
+        }
+
+        let dateKey = '';
+        if (dateMatched && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+          const maxDay = new Date(year, month, 0).getDate();
+          const safeDay = Math.min(day, maxDay);
+          dateKey = `${year}-${pad2(month)}-${pad2(safeDay)}`;
+        } else {
+          dateKey = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+        }
+
+        let startTime = '';
+        let timeMatched = false;
+
+        const korTimeMatch = working.match(/(오전|오후|아침|점심|저녁|밤)?\s*(\d{1,2})\s*시\s*(?:(\d{1,2})\s*분|반)?/);
+        if (korTimeMatch) {
+          const periodWord = korTimeMatch[1] || '';
+          let hour = Number(korTimeMatch[2]);
+          const hasHalf = /반$/.test(korTimeMatch[0]);
+          const minute = korTimeMatch[3] ? Number(korTimeMatch[3]) : (hasHalf ? 30 : 0);
+
+          if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+            if ((periodWord === '오후' || periodWord === '저녁' || periodWord === '밤') && hour < 12) {
+              hour += 12;
+            } else if (periodWord === '오전' && hour === 12) {
+              hour = 0;
+            }
+            startTime = `${pad2(hour)}:${pad2(minute)}`;
+            working = working.replace(korTimeMatch[0], ' ');
+            timeMatched = true;
+          }
+        }
+
+        if (!timeMatched) {
+          const colonTimeMatch = working.match(/(오전|오후)?\s*(\d{1,2}):(\d{2})/);
+          if (colonTimeMatch) {
+            const periodWord = colonTimeMatch[1] || '';
+            let hour = Number(colonTimeMatch[2]);
+            const minute = Number(colonTimeMatch[3]);
+            if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+              if (periodWord === '오후' && hour < 12) hour += 12;
+              if (periodWord === '오전' && hour === 12) hour = 0;
+              startTime = `${pad2(hour)}:${pad2(minute)}`;
+              working = working.replace(colonTimeMatch[0], ' ');
+              timeMatched = true;
+            }
+          }
+        }
+
+        const title = working.replace(/\s+/g, ' ').trim();
+        const categories = typeof state !== 'undefined' && Array.isArray(state.categories) ? state.categories : [];
+        const analysis = analyzeCategoryMatch(rawText, categories);
+
+        return {
+          dateKey,
+          startTime,
+          title,
+          category: analysis.category,
+          confident: analysis.confident
+        };
+      }
+
+      window.renderAmbiguousCategoryPicker = function () {
+        const pickerBox = document.getElementById('desk-quick-event-cat-picker');
+        const chipsBox = document.getElementById('desk-quick-event-cat-chips');
+        const labelEl = document.getElementById('desk-quick-event-cat-picker-title');
+        if (!pickerBox || !chipsBox) return;
+
+        if (!pendingAmbiguousDraft) {
+          pickerBox.classList.add('hidden');
+          chipsBox.innerHTML = '';
+          return;
+        }
+
+        const categories = typeof state !== 'undefined' && Array.isArray(state.categories) ? state.categories : [];
+        if (labelEl) {
+          labelEl.textContent = `"${pendingAmbiguousDraft.title}" 카테고리 선택:`;
+        }
+
+        chipsBox.innerHTML = categories.map(c => `
+          <button type="button"
+                  onclick="confirmAmbiguousQuickEventCategory('${c.id}')"
+                  class="px-2.5 py-1 rounded-lg text-[11px] font-bold text-[#2E231D] hover:brightness-95 transition-all"
+                  style="background-color: ${c.color || '#E8D7F1'}; border: 1px solid rgba(0,0,0,0.12);">
+            ${escapeHtml(c.name)}
+          </button>
+        `).join('');
+
+        pickerBox.classList.remove('hidden');
+      };
+
+      window.cancelAmbiguousQuickEvent = function () {
+        pendingAmbiguousDraft = null;
+        window.renderAmbiguousCategoryPicker();
+      };
+
+      window.confirmAmbiguousQuickEventCategory = function (categoryId) {
+        if (!pendingAmbiguousDraft) return;
+        const draft = pendingAmbiguousDraft;
+        pendingAmbiguousDraft = null;
+        window.renderAmbiguousCategoryPicker();
+        finalizeInsertQuickEvent(draft, categoryId);
+      };
+
+      function finalizeInsertQuickEvent(parsed, categoryId) {
+        const chosenId = categoryId || parsed.category?.id || state.categories?.[0]?.id || 'cat_life';
+        const chosenCat = state.categories?.find(c => c.id === chosenId) || { name: '일상·할일' };
+
+        state.events.push({
+          id: 'ev_' + Date.now(),
+          date: parsed.dateKey,
+          title: parsed.title,
+          startTime: parsed.startTime,
+          endTime: '',
+          categoryId: chosenId,
+          repeatYearly: false
+        });
+
+        const inp = document.getElementById('desk-quick-event-input');
+        if (inp) inp.value = '';
+        saveState();
+
+        if (typeof winState !== 'undefined' && winState.diary?.open && typeof renderDiary === 'function') {
+          renderDiary();
+        }
+        if (typeof renderDesktopWidgets === 'function') {
+          renderDesktopWidgets();
+        }
+        showToast(`'${parsed.title}' (${chosenCat.name}) 먼슬리에 추가되었습니다`);
+      }
+
+      window.onQuickEventInputTyped = function () {
+        if (pendingAmbiguousDraft) {
+          pendingAmbiguousDraft = null;
+          window.renderAmbiguousCategoryPicker();
+        }
+      };
+
+      window.submitDesktopQuickEvent = function () {
+        const inp = document.getElementById('desk-quick-event-input');
+        if (!inp) return;
+        const parsed = parseNaturalScheduleText(inp.value);
+        if (!parsed || !parsed.title) {
+          return showToast('일정 내용을 적어주세요');
+        }
+
+        if (!parsed.confident) {
+          pendingAmbiguousDraft = parsed;
+          window.renderAmbiguousCategoryPicker();
+          return;
+        }
+
+        pendingAmbiguousDraft = null;
+        window.renderAmbiguousCategoryPicker();
+        finalizeInsertQuickEvent(parsed, parsed.category?.id);
+      };
+
+      function buildQuickEventWidgetHTML() {
+        if (!quickWidgetCfg.enabled) return '';
+        return `
+          <div id="${DOM_ID}"
+               onmousedown="startDesktopItemDrag(event, 'widget', '${WIDGET_ID}')"
+               class="desktop-free-item os-widget rounded-2xl w-full md:w-[320px] z-[18] p-2 md:cursor-move flex flex-col gap-2"
+               style="left: ${quickWidgetCfg.xPct}%; top: ${quickWidgetCfg.yPct}%;">
+            <div class="flex items-center gap-1.5">
+              <input id="desk-quick-event-input"
+                     type="text"
+                     placeholder="입력"
+                     oninput="onQuickEventInputTyped()"
+                     onkeydown="if(event.key==='Enter'){ event.preventDefault(); submitDesktopQuickEvent(); }"
+                     class="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl theme-input text-xs font-normal select-text" />
+              <button type="button"
+                      onclick="submitDesktopQuickEvent()"
+                      class="px-3 py-1.5 rounded-xl cozy-btn accent-btn text-xs font-semibold shrink-0">
+                추가
+              </button>
+            </div>
+
+            <div id="desk-quick-event-cat-picker"
+                 class="hidden p-2 rounded-xl cozy-sub-card space-y-1.5"
+                 style="border: 1px solid var(--accent);">
+              <div class="flex items-center justify-between gap-2">
+                <span id="desk-quick-event-cat-picker-title" class="text-[11px] font-bold truncate">카테고리 선택:</span>
+                <button type="button" onclick="cancelAmbiguousQuickEvent()" class="text-[10px] font-bold opacity-70 hover:opacity-100 shrink-0">✕</button>
+              </div>
+              <div id="desk-quick-event-cat-chips" class="flex flex-wrap gap-1.5"></div>
+            </div>
+          </div>
+        `;
+      }
+
+      window.toggleQuickEventWidgetEnabled = function () {
+        quickWidgetCfg.enabled = !quickWidgetCfg.enabled;
+        saveExtraWidgetConfig();
+        if (typeof renderDesktopWidgets === 'function') renderDesktopWidgets();
+        if (typeof renderWidgetDrawer === 'function') renderWidgetDrawer();
+      };
+
+      function injectIntoWidgetDrawer() {
+        const drawerList = document.getElementById('widget-drawer-list');
+        if (!drawerList || document.getElementById('drawer-item-quick-event')) return;
+
+        const row = document.createElement('div');
+        row.id = 'drawer-item-quick-event';
+        row.className = 'p-2.5 rounded-xl flex items-center justify-between gap-2 transition-all';
+        row.style.backgroundColor = quickWidgetCfg.enabled ? 'var(--accent-soft)' : 'var(--paper-card)';
+        row.style.border = `1px solid ${quickWidgetCfg.enabled ? 'var(--accent)' : 'var(--border-soft)'}`;
+        row.innerHTML = `
+          <button type="button" onclick="toggleQuickEventWidgetEnabled()" class="flex-1 text-left min-w-0">
+            <p class="text-xs font-bold">⚡ 빠른 일정 입력</p>
+            <p class="text-[11px] mt-0.5 truncate" style="color: var(--ink-mid);">한 줄 입력으로 날짜·시간·카테고리 자동 등록</p>
+          </button>
+          <button type="button" onclick="toggleQuickEventWidgetEnabled()"
+                  class="text-[11px] font-bold px-2.5 py-1 rounded-full shrink-0 ${quickWidgetCfg.enabled ? 'accent-pill' : 'cozy-sub-card'}">
+            ${quickWidgetCfg.enabled ? 'ON' : 'OFF'}
+          </button>
+        `;
+        drawerList.prepend(row);
+      }
+
+      const origOnDesktopItemDragEnd = window.onDesktopItemDragEnd;
+      if (typeof origOnDesktopItemDragEnd === 'function' && !origOnDesktopItemDragEnd.__quickEventHooked) {
+        window.onDesktopItemDragEnd = function () {
+          const isQuick = dragCtx && dragCtx.kind === 'widget' && dragCtx.id === WIDGET_ID;
+          const nextX = dragCtx?.lastXPct;
+          const nextY = dragCtx?.lastYPct;
+          const moved = Boolean(dragCtx?.moved);
+          const ret = origOnDesktopItemDragEnd.apply(this, arguments);
+          if (isQuick && moved && nextX !== undefined && nextY !== undefined) {
+            quickWidgetCfg.xPct = nextX;
+            quickWidgetCfg.yPct = nextY;
+            saveExtraWidgetConfig();
+          }
+          return ret;
+        };
+        window.onDesktopItemDragEnd.__quickEventHooked = true;
+      }
+
+      const origRenderDesktopWidgets = window.renderDesktopWidgets;
+      if (typeof origRenderDesktopWidgets === 'function' && !origRenderDesktopWidgets.__quickEventHooked) {
+        window.renderDesktopWidgets = function () {
+          const prevInput = document.getElementById('desk-quick-event-input');
+          const draftVal = prevInput && document.activeElement === prevInput ? prevInput.value : null;
+
+          const ret = origRenderDesktopWidgets.apply(this, arguments);
+          const layer = document.getElementById('desktop-widgets-layer');
+          if (layer && quickWidgetCfg.enabled && !document.getElementById(DOM_ID)) {
+            layer.insertAdjacentHTML('beforeend', buildQuickEventWidgetHTML());
+          }
+          if (draftVal !== null) {
+            const nextInp = document.getElementById('desk-quick-event-input');
+            if (nextInp) {
+              nextInp.value = draftVal;
+              nextInp.focus();
+            }
+          }
+          window.renderAmbiguousCategoryPicker();
+          return ret;
+        };
+        window.renderDesktopWidgets.__quickEventHooked = true;
+      }
+
+      const origRenderWidgetDrawer = window.renderWidgetDrawer;
+      if (typeof origRenderWidgetDrawer === 'function' && !origRenderWidgetDrawer.__quickEventHooked) {
+        window.renderWidgetDrawer = function () {
+          const ret = origRenderWidgetDrawer.apply(this, arguments);
+          injectIntoWidgetDrawer();
+          return ret;
+        };
+        window.renderWidgetDrawer.__quickEventHooked = true;
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => {
+          if (typeof renderDesktopWidgets === 'function') renderDesktopWidgets();
+        });
+      } else if (typeof renderDesktopWidgets === 'function') {
+        renderDesktopWidgets();
+      }
+    })();
+
+// ==================== [건강 앱 패치] '운동 세트' 새 탭 (주간 위클리 + 세트 저장 · 매주 반복) ====================
+    (function applyHealthWeeklySetsTabPatch() {
+      const GYM_DAYS = [
+        { dow: 1, label: '월' },
+        { dow: 2, label: '화' },
+        { dow: 3, label: '수' },
+        { dow: 4, label: '목' },
+        { dow: 5, label: '금' },
+        { dow: 6, label: '토' },
+        { dow: 0, label: '일' }
+      ];
+
+      // 1) 건강 앱 탭 목록 & 프리셋에 '운동 세트' 탭 등록
+      if (typeof HEALTH_TAB_META !== 'undefined' && !HEALTH_TAB_META.some(t => t.key === 'sets')) {
+        HEALTH_TAB_META.splice(3, 0, {
+          key: 'sets',
+          label: '운동 세트',
+          fullLabel: '주간 운동 세트 플래너',
+          desc: '위클리처럼 매주 다르게 세트를 짜고, 저장된 세트를 매주 반복 적용'
+        });
+      }
+      if (typeof HEALTH_PRESETS !== 'undefined') {
+        if (HEALTH_PRESETS.all?.features) HEALTH_PRESETS.all.features.sets = true;
+        if (HEALTH_PRESETS.dietfit?.features) HEALTH_PRESETS.dietfit.features.sets = true;
+      }
+
+      let gymWeekMondayKey = '';
+
+      function getMondayOfDate(dateObj) {
+        const d = new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate());
+        const day = d.getDay();
+        const diff = day === 0 ? -6 : 1 - day;
+        d.setDate(d.getDate() + diff);
+        return d;
+      }
+
+      function getActiveGymWeekMonday() {
+        if (!gymWeekMondayKey) {
+          const base = parseDateKey(healthCursorDateKey || formatDateKey(TODAY));
+          gymWeekMondayKey = formatDateKey(getMondayOfDate(base));
+        }
+        return parseDateKey(gymWeekMondayKey);
+      }
+
+      function ensureGymSetsState() {
+        const h = ensureHealthState();
+        if (typeof h.features.sets !== 'boolean') h.features.sets = true;
+        if (!Array.isArray(h.savedGymSets)) h.savedGymSets = [];
+        if (!h.weeklyGymPlan || typeof h.weeklyGymPlan !== 'object') h.weeklyGymPlan = {};
+        if (!h.hiddenRepeatGymSets || typeof h.hiddenRepeatGymSets !== 'object') h.hiddenRepeatGymSets = {};
+        return h;
+      }
+
+      window.shiftGymWeek = function (deltaWeeks) {
+        const mon = getActiveGymWeekMonday();
+        mon.setDate(mon.getDate() + deltaWeeks * 7);
+        gymWeekMondayKey = formatDateKey(mon);
+        renderHealth();
+      };
+
+      window.jumpGymWeekThisWeek = function () {
+        gymWeekMondayKey = formatDateKey(getMondayOfDate(TODAY));
+        renderHealth();
+      };
+
+      // 저장된 세트 보관함에 새 세트 추가 (매주 반복 요일 지정 가능)
+      window.addSavedGymSetTemplate = function () {
+        const h = ensureGymSetsState();
+        const name = (document.getElementById('gsave-name-input')?.value || '').trim();
+        const weight = (document.getElementById('gsave-weight-input')?.value || '').trim();
+        const reps = Math.max(1, Math.round(Number(document.getElementById('gsave-reps-input')?.value) || 0));
+        const sets = Math.max(1, Math.round(Number(document.getElementById('gsave-sets-input')?.value) || 0));
+        const repeatDowRaw = document.getElementById('gsave-repeat-dow')?.value;
+        const repeatDow = repeatDowRaw === '' ? null : Number(repeatDowRaw);
+
+        if (!name) return showToast('저장할 운동 종목명을 입력해 주세요.');
+
+        h.savedGymSets.push({
+          id: 'gsav_' + Date.now(),
+          name,
+          weight,
+          reps,
+          sets,
+          repeatDow
+        });
+
+        saveState();
+        renderHealth();
+        showToast(repeatDow !== null ? `'${name}' 세트가 매주 반복으로 저장되었습니다!` : `'${name}' 세트가 보관함에 저장되었습니다!`);
+      };
+
+      window.deleteSavedGymSetTemplate = function (tplId) {
+        const h = ensureGymSetsState();
+        h.savedGymSets = h.savedGymSets.filter(t => t.id !== tplId);
+        saveState();
+        renderHealth();
+      };
+
+      window.cycleSavedGymSetRepeat = function (tplId) {
+        const h = ensureGymSetsState();
+        const tpl = h.savedGymSets.find(t => t.id === tplId);
+        if (!tpl) return;
+        const order = [null, 1, 2, 3, 4, 5, 6, 0];
+        const idx = order.indexOf(tpl.repeatDow ?? null);
+        tpl.repeatDow = order[(idx + 1) % order.length];
+        saveState();
+        renderHealth();
+      };
+
+      // 저장된 세트를 현재 주의 특정 날짜에 1클릭 추가
+      window.applySavedSetToDate = function (tplId, dateKey) {
+        const h = ensureGymSetsState();
+        const tpl = h.savedGymSets.find(t => t.id === tplId);
+        if (!tpl || !dateKey) return;
+        if (!Array.isArray(h.weeklyGymPlan[dateKey])) h.weeklyGymPlan[dateKey] = [];
+        h.weeklyGymPlan[dateKey].push({
+          id: 'gday_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
+          name: tpl.name,
+          weight: tpl.weight,
+          reps: tpl.reps,
+          sets: tpl.sets
+        });
+        saveState();
+        renderHealth();
+        showToast(`'${tpl.name}' 세트를 ${dateKey.slice(5)}에 추가했습니다.`);
+      };
+
+      // 특정 날짜에 새 세트 직접 작성
+      window.addCustomSetToDate = function (dateKey) {
+        const h = ensureGymSetsState();
+        const nameEl = document.getElementById(`gday-name-${dateKey}`);
+        const weightEl = document.getElementById(`gday-weight-${dateKey}`);
+        const repsEl = document.getElementById(`gday-reps-${dateKey}`);
+        const setsEl = document.getElementById(`gday-sets-${dateKey}`);
+
+        const name = (nameEl?.value || '').trim();
+        const weight = (weightEl?.value || '').trim();
+        const reps = Math.max(1, Math.round(Number(repsEl?.value) || 10));
+        const sets = Math.max(1, Math.round(Number(setsEl?.value) || 4));
+
+        if (!name) return showToast('운동 종목명을 입력해 주세요.');
+
+        if (!Array.isArray(h.weeklyGymPlan[dateKey])) h.weeklyGymPlan[dateKey] = [];
+        h.weeklyGymPlan[dateKey].push({
+          id: 'gday_' + Date.now(),
+          name,
+          weight,
+          reps,
+          sets
+        });
+
+        saveState();
+        renderHealth();
+      };
+
+      // 해당 날짜에 직접 쓴 세트를 보관함에도 저장
+      window.saveDaySetToTemplates = function (dateKey, itemId) {
+        const h = ensureGymSetsState();
+        const item = (h.weeklyGymPlan[dateKey] || []).find(i => i.id === itemId);
+        if (!item) return;
+        h.savedGymSets.push({
+          id: 'gsav_' + Date.now(),
+          name: item.name,
+          weight: item.weight || '',
+          reps: item.reps,
+          sets: item.sets,
+          repeatDow: null
+        });
+        saveState();
+        renderHealth();
+        showToast(`'${item.name}' 세트를 저장 보관함에 추가했습니다!`);
+      };
+
+      window.deleteDayGymSet = function (dateKey, itemId, isRepeat) {
+        const h = ensureGymSetsState();
+        if (isRepeat) {
+          if (!h.hiddenRepeatGymSets[dateKey]) h.hiddenRepeatGymSets[dateKey] = [];
+          if (!h.hiddenRepeatGymSets[dateKey].includes(itemId)) {
+            h.hiddenRepeatGymSets[dateKey].push(itemId);
+          }
+        } else {
+          h.weeklyGymPlan[dateKey] = (h.weeklyGymPlan[dateKey] || []).filter(i => i.id !== itemId);
+        }
+        saveState();
+        renderHealth();
+      };
+
+      window.toggleDayGymSetCheck = function (dateKey, itemId) {
+        const log = getHealthDayLog(dateKey);
+        if (!log.gymSetChecks || typeof log.gymSetChecks !== 'object') log.gymSetChecks = {};
+        log.gymSetChecks[itemId] = !log.gymSetChecks[itemId];
+        saveState();
+        renderHealth();
+      };
+
+      // 지난주 세트 전체를 이번 주로 복사
+      window.copyLastWeekGymSets = function () {
+        const h = ensureGymSetsState();
+        const mon = getActiveGymWeekMonday();
+        let copied = 0;
+        for (let i = 0; i < 7; i++) {
+          const curD = new Date(mon);
+          curD.setDate(mon.getDate() + i);
+          const prevD = new Date(curD);
+          prevD.setDate(curD.getDate() - 7);
+
+          const curKey = formatDateKey(curD);
+          const prevKey = formatDateKey(prevD);
+          const prevItems = h.weeklyGymPlan[prevKey] || [];
+          if (prevItems.length > 0) {
+            if (!Array.isArray(h.weeklyGymPlan[curKey])) h.weeklyGymPlan[curKey] = [];
+            prevItems.forEach(item => {
+              h.weeklyGymPlan[curKey].push({
+                id: 'gday_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+                name: item.name,
+                weight: item.weight,
+                reps: item.reps,
+                sets: item.sets
+              });
+              copied += 1;
+            });
+          }
+        }
+        if (copied === 0) return showToast('지난주에 직접 작성된 세트가 없습니다.');
+        saveState();
+        renderHealth();
+        showToast(`지난주 운동 세트 ${copied}개를 이번 주로 복사했습니다!`);
+      };
+
+      // 해당 날짜 완료 세트를 운동·활동 기록에 등록
+      window.logDayGymSetsToWorkout = function (dateKey) {
+        const h = ensureGymSetsState();
+        const dObj = parseDateKey(dateKey);
+        const dow = dObj.getDay();
+        const hidden = h.hiddenRepeatGymSets[dateKey] || [];
+        const repeats = (h.savedGymSets || []).filter(t => t.repeatDow === dow && !hidden.includes(t.id));
+        const customs = h.weeklyGymPlan[dateKey] || [];
+        const allItems = [...repeats, ...customs];
+        if (allItems.length === 0) return showToast('이 날짜에 등록된 세트가 없습니다.');
+
+        const log = getHealthDayLog(dateKey);
+        const summary = allItems.map(s => `${s.name}(${s.sets}세트)`).join(', ');
+        const estMin = Math.max(15, allItems.reduce((acc, s) => acc + (Number(s.sets) || 1) * 3, 0));
+
+        log.workouts.push({
+          id: 'wk_' + Date.now(),
+          type: '헬스·웨이트',
+          title: `[운동 세트] ${summary}`,
+          minutes: estMin,
+          kcal: estMin * 5
+        });
+        if (!log.gymSetChecks) log.gymSetChecks = {};
+        allItems.forEach(s => { log.gymSetChecks[s.id] = true; });
+
+        saveState();
+        renderHealth();
+        showToast(`${dateKey.slice(5)} 운동 세트가 운동 기록에 추가되었습니다!`);
+      };
+
+      function getDowKorLabel(dow) {
+        if (dow === null || dow === undefined) return '반복 안함';
+        const found = GYM_DAYS.find(d => d.dow === Number(dow));
+        return found ? `매주 ${found.label}` : '반복 안함';
+      }
+
+      function renderHealthSetsTab(container) {
+        const h = ensureGymSetsState();
+        const mon = getActiveGymWeekMonday();
+        const sun = new Date(mon);
+        sun.setDate(mon.getDate() + 6);
+        const todayKey = formatDateKey(TODAY);
+
+        const weekDates = Array.from({ length: 7 }, (_, i) => {
+          const d = new Date(mon);
+          d.setDate(mon.getDate() + i);
+          const dk = formatDateKey(d);
+          const dow = d.getDay();
+          const dayInfo = GYM_DAYS.find(x => x.dow === dow) || { label: '' };
+          return { dateObj: d, dateKey: dk, dow, label: dayInfo.label };
+        });
+
+        const savedHTML = h.savedGymSets.length > 0
+          ? `<div class="flex flex-wrap gap-2">
+              ${h.savedGymSets.map(tpl => {
+                const detail = `${tpl.weight ? `${escapeHtml(tpl.weight)}kg × ` : ''}${tpl.reps}회 × ${tpl.sets}세트`;
+                const isRep = tpl.repeatDow !== null && tpl.repeatDow !== undefined;
+                return `
+                  <div class="p-2.5 rounded-xl cozy-sub-card flex flex-wrap items-center gap-2 text-xs">
+                    <div>
+                      <span class="font-bold">${escapeHtml(tpl.name)}</span>
+                      <span class="text-[11px] ml-1 tabular-nums" style="color: var(--ink-mid);">${detail}</span>
+                    </div>
+                    <button type="button" onclick="cycleSavedGymSetRepeat('${tpl.id}')"
+                            class="px-2 py-0.5 rounded-full text-[10px] font-bold ${isRep ? 'accent-pill' : 'cozy-btn'}"
+                            title="클릭하여 매주 반복 요일 변경">
+                      🔁 ${getDowKorLabel(tpl.repeatDow)}
+                    </button>
+                    <select onchange="if(this.value){ applySavedSetToDate('${tpl.id}', this.value); this.value=''; }"
+                            class="px-1.5 py-0.5 rounded-lg theme-input text-[10px] font-bold">
+                      <option value="">+ 요일에 넣기</option>
+                      ${weekDates.map(wd => `<option value="${wd.dateKey}">${wd.label} (${wd.dateKey.slice(5)})</option>`).join('')}
+                    </select>
+                    <button type="button" onclick="deleteSavedGymSetTemplate('${tpl.id}')"
+                            class="text-red-400 hover:text-red-600 px-1 font-bold" title="보관함에서 삭제">✕</button>
+                  </div>
+                `;
+              }).join('')}
+            </div>`
+          : `<p class="text-xs py-2" style="color: var(--ink-soft);">저장된 세트가 없습니다. 자주 하는 세트를 저장하고 <b>매주 반복 요일</b>을 지정하거나 원하는 날에 바로 넣어보세요.</p>`;
+
+        const weekCardsHTML = weekDates.map(wd => {
+          const isToday = wd.dateKey === todayKey;
+          const hidden = h.hiddenRepeatGymSets[wd.dateKey] || [];
+          const repeats = (h.savedGymSets || [])
+            .filter(t => t.repeatDow === wd.dow && !hidden.includes(t.id))
+            .map(t => ({ ...t, isRepeat: true }));
+          const customs = (h.weeklyGymPlan[wd.dateKey] || []).map(c => ({ ...c, isRepeat: false }));
+          const items = [...repeats, ...customs];
+
+          const log = h.logs?.[wd.dateKey];
+          const checks = log?.gymSetChecks || {};
+          const doneCnt = items.filter(it => Boolean(checks[it.id])).length;
+
+          const itemsHTML = items.length > 0
+            ? items.map(it => {
+                const isDone = Boolean(checks[it.id]);
+                const detail = `${it.weight ? `${escapeHtml(it.weight)}kg × ` : ''}${it.reps}회 × ${it.sets}세트`;
+                return `
+                  <div class="p-2 rounded-xl cozy-sub-card flex items-center justify-between gap-1.5 text-xs"
+                       style="${isDone ? 'background-color: var(--accent-soft); border: 1px solid var(--accent);' : ''}">
+                    <label class="flex items-center gap-2 min-w-0 flex-1 cursor-pointer">
+                      <input type="checkbox" ${isDone ? 'checked' : ''}
+                             onchange="toggleDayGymSetCheck('${wd.dateKey}', '${it.id}')"
+                             class="w-3.5 h-3.5 shrink-0" style="accent-color: var(--accent);" />
+                      <div class="min-w-0">
+                        <div class="flex items-center gap-1">
+                          <span class="font-bold truncate ${isDone ? 'line-through opacity-70' : ''}">${escapeHtml(it.name)}</span>
+                          ${it.isRepeat ? `<span class="text-[9px] px-1 py-0.2 rounded cozy-card shrink-0" title="매주 반복 세트">🔁</span>` : ''}
+                        </div>
+                        <p class="text-[10px] tabular-nums" style="color: var(--ink-mid);">${detail}</p>
+                      </div>
+                    </label>
+                    <div class="flex items-center gap-0.5 shrink-0">
+                      ${!it.isRepeat ? `
+                        <button type="button" onclick="saveDaySetToTemplates('${wd.dateKey}', '${it.id}')"
+                                class="text-[10px] px-1 py-0.5 rounded cozy-btn" title="보관함에 저장">💾</button>
+                      ` : ''}
+                      <button type="button" onclick="deleteDayGymSet('${wd.dateKey}', '${it.id}', ${it.isRepeat})"
+                              class="text-[11px] text-red-400 hover:text-red-600 px-1 font-bold"
+                              title="${it.isRepeat ? '이번 주에서만 숨기기' : '삭제'}">✕</button>
+                    </div>
+                  </div>
+                `;
+              }).join('')
+            : `<p class="text-[11px] py-3 text-center" style="color: var(--ink-soft);">휴식일 또는 세트 미등록</p>`;
+
+          return `
+            <div class="cozy-card rounded-2xl p-3.5 flex flex-col justify-between gap-3 ${isToday ? 'ring-2 ring-[var(--accent)]' : ''}">
+              <div class="space-y-2.5">
+                <div class="flex items-center justify-between pb-2" style="border-bottom: 1px solid var(--line-subtle);">
+                  <div class="flex items-center gap-1.5">
+                    <span class="w-6 h-6 rounded-full text-xs font-bold flex items-center justify-center ${isToday ? 'accent-pill' : 'cozy-sub-card'}">${wd.label}</span>
+                    <span class="text-xs font-bold tabular-nums">${wd.dateObj.getMonth() + 1}/${wd.dateObj.getDate()}</span>
+                    ${items.length > 0 ? `<span class="text-[10px] font-bold" style="color: var(--ink-soft);">(${doneCnt}/${items.length})</span>` : ''}
+                  </div>
+                  ${items.length > 0 ? `
+                    <button type="button" onclick="logDayGymSetsToWorkout('${wd.dateKey}')"
+                            class="px-2 py-0.5 rounded-lg cozy-btn text-[10px] font-bold"
+                            title="이 날 세트를 운동 기록에 반영">✓ 기록</button>
+                  ` : ''}
+                </div>
+
+                <div class="space-y-1.5">${itemsHTML}</div>
+              </div>
+
+              <div class="pt-2 space-y-1.5" style="border-top: 1px solid var(--line-subtle);">
+                <input id="gday-name-${wd.dateKey}" type="text" placeholder="+ 종목명 (Enter)"
+                       onkeydown="if(event.key==='Enter') addCustomSetToDate('${wd.dateKey}')"
+                       class="w-full px-2.5 py-1 rounded-lg theme-input text-xs font-bold" />
+                <div class="grid grid-cols-[1fr_1fr_1fr_auto] gap-1">
+                  <input id="gday-weight-${wd.dateKey}" type="text" placeholder="kg"
+                         onkeydown="if(event.key==='Enter') addCustomSetToDate('${wd.dateKey}')"
+                         class="w-full px-1.5 py-1 rounded-lg theme-input text-[11px] text-center tabular-nums" />
+                  <input id="gday-reps-${wd.dateKey}" type="number" min="1" value="10" title="횟수"
+                         onkeydown="if(event.key==='Enter') addCustomSetToDate('${wd.dateKey}')"
+                         class="w-full px-1.5 py-1 rounded-lg theme-input text-[11px] text-center tabular-nums" />
+                  <input id="gday-sets-${wd.dateKey}" type="number" min="1" value="4" title="세트 수"
+                         onkeydown="if(event.key==='Enter') addCustomSetToDate('${wd.dateKey}')"
+                         class="w-full px-1.5 py-1 rounded-lg theme-input text-[11px] text-center tabular-nums" />
+                  <button type="button" onclick="addCustomSetToDate('${wd.dateKey}')"
+                          class="px-2.5 py-1 rounded-lg cozy-btn accent-btn text-xs font-bold">+</button>
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('');
+
+        container.innerHTML = `
+          <div class="max-w-[1440px] mx-auto space-y-5">
+            <!-- 상단 주차 이동 바 -->
+            <div class="cozy-card rounded-2xl p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-2.5">
+              <div class="flex items-center gap-2">
+                <div class="flex items-center gap-1 px-1.5 py-0.5 rounded-xl" style="background-color: var(--surface-sub); border: 1px solid var(--line-subtle);">
+                  <button type="button" onclick="shiftGymWeek(-1)" class="w-7 h-7 rounded-lg font-bold text-xs">&lt;</button>
+                  <span class="text-xs sm:text-sm font-bold px-2 tabular-nums">
+                    ${mon.getFullYear()}.${mon.getMonth() + 1}.${mon.getDate()} ~ ${sun.getMonth() + 1}.${sun.getDate()}
+                  </span>
+                  <button type="button" onclick="shiftGymWeek(1)" class="w-7 h-7 rounded-lg font-bold text-xs">&gt;</button>
+                </div>
+                <button type="button" onclick="jumpGymWeekThisWeek()" class="px-2.5 py-1.5 rounded-xl cozy-btn text-xs font-bold">이번 주</button>
+              </div>
+              <button type="button" onclick="copyLastWeekGymSets()" class="px-3 py-1.5 rounded-xl cozy-btn text-xs font-bold">
+                📋 지난주 세트 복사
+              </button>
+            </div>
+
+            <!-- 저장된 세트 보관함 & 매주 반복 설정 -->
+            <div class="cozy-card rounded-2xl p-4 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2 pb-2" style="border-bottom: 1px solid var(--line-subtle);">
+                <div>
+                  <h3 class="text-sm font-bold">💾 저장된 운동 세트 보관함 (${h.savedGymSets.length}개)</h3>
+                  <p class="text-[11px]" style="color: var(--ink-soft);">세트를 저장하고 <b>매주 반복 요일</b>을 켜면 매주 자동으로 들어가고, 아니면 원하는 날짜에 바로 넣을 수 있어요.</p>
+                </div>
+              </div>
+
+              ${savedHTML}
+
+              <div class="pt-2 grid grid-cols-2 sm:grid-cols-[1fr_76px_68px_68px_115px_auto] gap-2 items-end" style="border-top: 1px solid var(--line-subtle);">
+                <div class="col-span-2 sm:col-span-1">
+                  <label class="block text-[10px] font-bold mb-1" style="color: var(--ink-soft);">종목명</label>
+                  <input id="gsave-name-input" type="text" placeholder="예: 벤치프레스, 스쿼트"
+                         onkeydown="if(event.key==='Enter') addSavedGymSetTemplate()"
+                         class="w-full px-3 py-1.5 rounded-xl theme-input text-xs font-bold" />
+                </div>
+                <div>
+                  <label class="block text-[10px] font-bold mb-1" style="color: var(--ink-soft);">중량(kg)</label>
+                  <input id="gsave-weight-input" type="text" placeholder="60"
+                         class="w-full px-2 py-1.5 rounded-xl theme-input text-xs text-center font-bold tabular-nums" />
+                </div>
+                <div>
+                  <label class="block text-[10px] font-bold mb-1" style="color: var(--ink-soft);">횟수</label>
+                  <input id="gsave-reps-input" type="number" min="1" value="10"
+                         class="w-full px-2 py-1.5 rounded-xl theme-input text-xs text-center font-bold tabular-nums" />
+                </div>
+                <div>
+                  <label class="block text-[10px] font-bold mb-1" style="color: var(--ink-soft);">세트</label>
+                  <input id="gsave-sets-input" type="number" min="1" value="4"
+                         class="w-full px-2 py-1.5 rounded-xl theme-input text-xs text-center font-bold tabular-nums" />
+                </div>
+                <div>
+                  <label class="block text-[10px] font-bold mb-1" style="color: var(--ink-soft);">매주 반복</label>
+                  <select id="gsave-repeat-dow" class="w-full px-2 py-1.5 rounded-xl theme-input text-xs font-bold">
+                    <option value="">반복 안함</option>
+                    ${GYM_DAYS.map(d => `<option value="${d.dow}">매주 ${d.label}요일</option>`).join('')}
+                  </select>
+                </div>
+                <button type="button" onclick="addSavedGymSetTemplate()"
+                        class="col-span-2 sm:col-span-1 px-3.5 py-1.5 rounded-xl cozy-btn accent-btn text-xs font-bold shrink-0">
+                  + 세트 저장
+                </button>
+              </div>
+            </div>
+
+            <!-- 일주일(월~일) 위클리 세트 보드 -->
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-3">
+              ${weekCardsHTML}
+            </div>
+          </div>
+        `;
+      }
+
+      // 건강 앱 렌더링 시 'sets' 탭 연결
+      const origRenderHealth = window.renderHealth;
+      if (typeof origRenderHealth === 'function' && !origRenderHealth.__gymSetsTabHooked) {
+        window.renderHealth = function () {
+          ensureGymSetsState();
+          origRenderHealth.apply(this, arguments);
+          if (currentHealthTab === 'sets') {
+            const container = document.getElementById('health-content');
+            if (container) renderHealthSetsTab(container);
+          }
+        };
+        window.renderHealth.__gymSetsTabHooked = true;
+      }
+    })();
+
   </script>
 </body>
 </html>
