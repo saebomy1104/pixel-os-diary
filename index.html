@@ -28445,10 +28445,10 @@
               }).join('')}
             </div>`
           : `<div class="cozy-card rounded-2xl p-8 text-center space-y-2.5">
-               <p class="text-xs sm:text-sm" style="color: var(--ink-soft);">${year}년 ${month + 1}월에 붙은 폴라로이드 일기가 아직 없습니다.</p>
+               <p class="text-xs sm:text-sm" style="color: var(--ink-soft);">${year}년 ${month + 1}월에 붙은 일기가 아직 없습니다.</p>
                <button type="button" onclick="jumpToDaily('${formatDateKey(TODAY)}')"
                        class="px-3.5 py-1.5 rounded-xl cozy-btn accent-btn text-xs font-bold">
-                 📷 오늘 첫 폴라로이드 남기기
+                 📷 오늘 첫 일기 남기기
                </button>
              </div>`;
 
@@ -28456,7 +28456,7 @@
           <div class="max-w-[1440px] mx-auto space-y-4">
             <div class="cozy-card rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2">
-                <h3 class="text-sm sm:text-base font-bold">📷 ${year}년 ${month + 1}월 폴라로이드 일기</h3>
+                <h3 class="text-sm sm:text-base font-bold">📷 ${year}년 ${month + 1}월 일기</h3>
                 <span class="text-xs font-bold px-2 py-0.5 rounded-full cozy-sub-card tabular-nums">${entries.length}장</span>
               </div>
               <button type="button" onclick="toggleDiaryListSort()"
