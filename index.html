@@ -31886,6 +31886,1318 @@
       else bootPreorderPatch();
     })();
 
+    // ==================== [안전 복구 패치] 시작 메뉴 전용 휴지통 (클릭 복구 & 14일 자동 영구삭제) ====================
+    (function applyTrashBinAutoRestorePatch() {
+      const RETENTION_DAYS = 14;
+      const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000;
+      const MAX_TRASH_ITEMS = 200;
+
+      let prevStateSnap = null;
+      let activeTrashFilter = 'all';
+      const esc = (s) => (typeof escapeHtml === 'function'
+        ? escapeHtml(String(s ?? ''))
+        : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
+
+      // 혹시 이전 버전의 바탕화면 휴지통 아이콘이 남아있다면 즉시 제거
+      document.getElementById('desktop-trash-icon-btn')?.remove();
+
+      // 1) 휴지통 저장소 초기화
+      function ensureTrashState() {
+        if (typeof state === 'undefined' || !state) return { items: [] };
+        if (!state.trashBin || typeof state.trashBin !== 'object') {
+          state.trashBin = { items: [] };
+        }
+        if (!Array.isArray(state.trashBin.items)) state.trashBin.items = [];
+        return state.trashBin;
+      }
+
+      // 2) 가벼운 구조 스냅샷 생성 (문자열·사진 데이터는 복사하지 않고 참조만 유지해 렉 0%)
+      function takeLightSnapshot(obj, depth = 0) {
+        if (depth > 5 || obj === null || typeof obj !== 'object') return obj;
+        if (Array.isArray(obj)) {
+          return obj.map(item => takeLightSnapshot(item, depth + 1));
+        }
+        const out = {};
+        for (const k of Object.keys(obj)) {
+          if (k === 'trashBin') continue;
+          out[k] = takeLightSnapshot(obj[k], depth + 1);
+        }
+        return out;
+      }
+
+      // 3) 경로별 앱 이름 · 배지 분류기
+      function classifyPathMeta(path) {
+        const p0 = path[0] || '';
+        const p1 = path[1] || '';
+        if (p0 === 'daily') return { group: 'diary', badge: '📔 데일리 일기' };
+        if (p0 === 'events') return { group: 'diary', badge: '📅 일정' };
+        if (p0 === 'trackers') return { group: 'diary', badge: '✅ 습관 트래커' };
+        if (p0 === 'ddays') return { group: 'diary', badge: '⏳ D-Day' };
+        if (p0 === 'savedPins') return { group: 'diary', badge: '📍 저장 장소' };
+        if (p0 === 'stickies' || p0 === 'widgets') return { group: 'etc', badge: '📝 바탕화면 메모' };
+        if (p0 === 'desktopBookmarks') return { group: 'etc', badge: '🔗 북마크' };
+        if (p0 === 'diary' || p0 === 'todos' || p0 === 'weeklyTodos' || p0 === 'weekly') return { group: 'diary', badge: '📝 다이어리 할일' };
+        if (p0 === 'budget') {
+          if (p1 === 'transactions') return { group: 'budget', badge: '💸 수입·지출' };
+          if (p1 === 'paymentMethods') return { group: 'budget', badge: '💳 카드·선불수단' };
+          if (p1 === 'fixedExpenses') return { group: 'budget', badge: '📌 고정지출' };
+          if (p1 === 'investments') return { group: 'budget', badge: '📈 투자 종목' };
+          if (p1 === 'prepaidTopups') return { group: 'budget', badge: '⚡ 선불충전' };
+          return { group: 'budget', badge: '🏦 가계부·자산' };
+        }
+        if (p0 === 'fxWallet') return { group: 'budget', badge: '🌏 외화·직구' };
+        if (p0 === 'wish') return { group: 'wish', badge: '🎁 위시·내구매품' };
+        if (p0 === 'hobbyTrade') return { group: 'wish', badge: p1 === 'resale' ? '📦 양도·정산' : '✈️ 직구·배대지' };
+        if (p0 === 'preorderBoard') return { group: 'wish', badge: '🗓️ 프리오더' };
+        if (p0 === 'study') return { group: 'etc', badge: '📚 공부' };
+        if (p0 === 'culture') return { group: 'etc', badge: '🎬 문화생활' };
+        if (p0 === 'health') return { group: 'etc', badge: '💪 건강' };
+        if (p0 === 'gourmet') return { group: 'etc', badge: '🍰 맛집·카페' };
+        if (p0 === 'travel') return { group: 'etc', badge: '✈️ 여행' };
+        if (p0 === 'goals') return { group: 'etc', badge: '🎯 목표·버킷' };
+        return { group: 'etc', badge: '🗂️ 기록 항목' };
+      }
+
+      // 항목에서 사람이 읽기 좋은 제목과 보조 설명 추출
+      function extractItemSummary(item, path) {
+        const rawTitle =
+          item?.title ||
+          item?.name ||
+          item?.text ||
+          item?.placeName ||
+          item?.subject ||
+          item?.goal ||
+          item?.content ||
+          item?.memo ||
+          item?.label ||
+          '삭제된 항목';
+
+        const cleanTitle = String(rawTitle).replace(/\s+/g, ' ').trim().slice(0, 60) || '제목 없음';
+        const parts = [];
+        if (item?.date) parts.push(item.date);
+        else if (item?.releaseYm) parts.push(`${item.releaseYm} 발매`);
+        else if (item?.targetDate) parts.push(item.targetDate);
+
+        if (item?.amount !== undefined && item?.amount !== '') {
+          const cur = item?.currency ? `${item.currency} ` : '₩';
+          parts.push(`${cur}${Number(item.amount).toLocaleString('ko-KR')}`);
+        } else if (item?.price !== undefined && Number(item.price) > 0) {
+          parts.push(`₩${Number(item.price).toLocaleString('ko-KR')}`);
+        } else if (item?.fxAmount !== undefined) {
+          parts.push(`${item.currency || ''} ${Number(item.fxAmount).toLocaleString('ko-KR')}`);
+        } else if (item?.balance !== undefined && Number(item.balance) > 0) {
+          parts.push(`잔액 ${Number(item.balance).toLocaleString('ko-KR')}`);
+        }
+
+        return {
+          title: cleanTitle,
+          sub: parts.join(' · ') || path.join(' › ')
+        };
+      }
+
+      function pushTrashEntry(entry) {
+        const tb = ensureTrashState();
+        const dup = tb.items.find(x =>
+          x.kind === entry.kind &&
+          x.itemKey === entry.itemKey &&
+          Math.abs((Date.now() - x.deletedAt)) < 1500
+        );
+        if (dup) return;
+
+        tb.items.unshift({
+          trashId: 'tr_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+          deletedAt: Date.now(),
+          ...entry
+        });
+
+        if (tb.items.length > MAX_TRASH_ITEMS) {
+          tb.items.length = MAX_TRASH_ITEMS;
+        }
+      }
+
+      // 4) 이전 상태와 현재 상태를 비교해 삭제된 데이터 자동 포착
+      function detectDeletedItems(prev, curr) {
+        if (!prev || !curr) return false;
+        let addedCount = 0;
+
+        // A. 데일리 일기 본문 통째 삭제 & 첨부 폴라로이드 개별 사진 삭제 감지
+        const prevDaily = prev.daily || {};
+        const currDaily = curr.daily || {};
+        for (const dk of Object.keys(prevDaily)) {
+          const pEntry = prevDaily[dk];
+          if (!pEntry || typeof pEntry !== 'object') continue;
+          const pHasBody = Boolean((pEntry.text && pEntry.text.trim()) || pEntry.mood || (Array.isArray(pEntry.photos) && pEntry.photos.length > 0));
+          if (!pHasBody) continue;
+
+          const cEntry = currDaily[dk];
+          const cHasBody = Boolean(cEntry && ((cEntry.text && cEntry.text.trim()) || cEntry.mood || (Array.isArray(cEntry.photos) && cEntry.photos.length > 0)));
+
+          if (!cHasBody) {
+            const snippet = (pEntry.text || '').replace(/\s+/g, ' ').trim().slice(0, 55) || '(기분 · 사진 일기)';
+            pushTrashEntry({
+              kind: 'daily_entry',
+              group: 'diary',
+              badge: '📔 데일리 일기',
+              itemKey: `daily:${dk}`,
+              dateKey: dk,
+              title: `${dk} 일기`,
+              sub: snippet,
+              payload: JSON.parse(JSON.stringify(pEntry))
+            });
+            addedCount++;
+          } else if (Array.isArray(pEntry.photos) && pEntry.photos.length > 0) {
+            const cPhotos = Array.isArray(cEntry?.photos) ? cEntry.photos : [];
+            if (cPhotos.length < pEntry.photos.length) {
+              const remainPool = [...cPhotos];
+              pEntry.photos.forEach((ph, idx) => {
+                const foundIdx = remainPool.indexOf(ph);
+                if (foundIdx !== -1) {
+                  remainPool.splice(foundIdx, 1);
+                } else if (ph) {
+                  pushTrashEntry({
+                    kind: 'daily_photo',
+                    group: 'diary',
+                    badge: '🖼️ 일기 폴라로이드',
+                    itemKey: `photo:${dk}:${idx}:${String(ph).slice(-16)}`,
+                    dateKey: dk,
+                    title: `${dk} 첨부 사진`,
+                    sub: '클릭하면 해당 날짜 일기장에 사진이 다시 추가됩니다',
+                    payload: ph
+                  });
+                  addedCount++;
+                }
+              });
+            }
+          }
+        }
+
+        // B. 모든 앱 내부의 ID 기반 배열 항목 삭제 자동 감지 (최대 깊이 5)
+        function walkArrays(pNode, cNode, path, depth) {
+          if (depth > 5 || !pNode || typeof pNode !== 'object') return;
+          if (path[0] === 'trashBin') return;
+
+          if (Array.isArray(pNode)) {
+            const cArr = Array.isArray(cNode) ? cNode : [];
+            const hasIdObjects = pNode.some(x => x && typeof x === 'object' && x.id !== undefined);
+            if (hasIdObjects) {
+              const currIds = new Set(cArr.filter(x => x && typeof x === 'object' && x.id !== undefined).map(x => String(x.id)));
+              pNode.forEach((item) => {
+                if (!item || typeof item !== 'object' || item.id === undefined) return;
+                if (!currIds.has(String(item.id))) {
+                  if ('text' in item && !item.title && !item.name && !String(item.text || '').trim()) return;
+                  const meta = classifyPathMeta(path);
+                  const sum = extractItemSummary(item, path);
+                  pushTrashEntry({
+                    kind: 'array_item',
+                    group: meta.group,
+                    badge: meta.badge,
+                    itemKey: `${path.join('.')}:${item.id}`,
+                    path,
+                    title: sum.title,
+                    sub: sum.sub,
+                    payload: JSON.parse(JSON.stringify(item))
+                  });
+                  addedCount++;
+                }
+              });
+            }
+            if (Array.isArray(cNode)) {
+              pNode.forEach((pItem) => {
+                if (!pItem || typeof pItem !== 'object' || pItem.id === undefined) return;
+                const cMatch = cNode.find(x => x && x.id === pItem.id);
+                if (cMatch) {
+                  for (const k of Object.keys(pItem)) {
+                    if (Array.isArray(pItem[k])) {
+                      walkArrays(pItem[k], cMatch[k], [...path, { byId: pItem.id }, k], depth + 1);
+                    }
+                  }
+                }
+              });
+            }
+            return;
+          }
+
+          for (const key of Object.keys(pNode)) {
+            if (key === 'trashBin' || key === 'daily') continue;
+            const pVal = pNode[key];
+            const cVal = cNode ? cNode[key] : undefined;
+            if (pVal && typeof pVal === 'object') {
+              walkArrays(pVal, cVal, [...path, key], depth + 1);
+            }
+          }
+        }
+
+        walkArrays(prev, curr, [], 0);
+        return addedCount > 0;
+      }
+
+      // 5) 2주(14일) 지난 항목 자동 영구 소거
+      function purgeExpiredTrashItems(saveIfChanged = true) {
+        const tb = ensureTrashState();
+        const now = Date.now();
+        const beforeLen = tb.items.length;
+        tb.items = tb.items.filter(item => item && (now - (Number(item.deletedAt) || now)) < RETENTION_MS);
+
+        if (tb.items.length !== beforeLen) {
+          if (saveIfChanged && typeof origSaveState === 'function') {
+            window.__skipTrashCapture = true;
+            try { origSaveState(); } finally { window.__skipTrashCapture = false; }
+          }
+          updateStartMenuTrashButton();
+          return beforeLen - tb.items.length;
+        }
+        return 0;
+      }
+
+      // 6) 전체 앱 화면 안전 새로고침 헬퍼
+      function refreshAllAppViews() {
+        const fns = [
+          'renderDiary', 'renderBudget', 'renderStudy', 'renderCulture',
+          'renderHealth', 'renderGourmet', 'renderTravel', 'renderWish',
+          'renderGoals', 'renderDesktopWidgets', 'renderDesktopIcons',
+          'renderMiniCalWidget', 'renderDdayWidget'
+        ];
+        fns.forEach((fn) => {
+          if (typeof window[fn] === 'function') {
+            try { window[fn](); } catch (e) {}
+          }
+        });
+        updateStartMenuTrashButton();
+      }
+
+      // 7) 클릭 시 항목 복구 로직
+      window.restoreTrashItem = function (trashId) {
+        const tb = ensureTrashState();
+        const idx = tb.items.findIndex(x => x.trashId === trashId);
+        if (idx === -1) return;
+        const entry = tb.items[idx];
+
+        window.__skipTrashCapture = true;
+        try {
+          if (entry.kind === 'daily_entry') {
+            if (!state.daily || typeof state.daily !== 'object') state.daily = {};
+            const existing = state.daily[entry.dateKey];
+            const hasNewText = existing && existing.text && existing.text.trim();
+            if (hasNewText) {
+              existing.text = `${existing.text}\n\n[복구된 일기]\n${entry.payload.text || ''}`.trim();
+              if (!existing.mood && entry.payload.mood) existing.mood = entry.payload.mood;
+              if (Array.isArray(entry.payload.photos)) {
+                existing.photos = [...(existing.photos || []), ...entry.payload.photos];
+              }
+            } else {
+              state.daily[entry.dateKey] = JSON.parse(JSON.stringify(entry.payload));
+            }
+          } else if (entry.kind === 'daily_photo') {
+            if (!state.daily || typeof state.daily !== 'object') state.daily = {};
+            if (!state.daily[entry.dateKey]) {
+              state.daily[entry.dateKey] = { text: '', mood: '', song: '', location: '', photos: [] };
+            }
+            if (!Array.isArray(state.daily[entry.dateKey].photos)) {
+              state.daily[entry.dateKey].photos = [];
+            }
+            state.daily[entry.dateKey].photos.push(entry.payload);
+          } else if (entry.kind === 'array_item' && Array.isArray(entry.path)) {
+            let target = state;
+            for (let i = 0; i < entry.path.length - 1; i++) {
+              const seg = entry.path[i];
+              if (seg && typeof seg === 'object' && seg.byId !== undefined) {
+                if (Array.isArray(target)) {
+                  target = target.find(x => x && x.id === seg.byId);
+                }
+              } else {
+                if (target[seg] === undefined) {
+                  const nextSeg = entry.path[i + 1];
+                  target[seg] = typeof nextSeg === 'string' ? {} : [];
+                }
+                target = target[seg];
+              }
+              if (!target) break;
+            }
+
+            const lastKey = entry.path[entry.path.length - 1];
+            if (target && typeof lastKey === 'string') {
+              if (!Array.isArray(target[lastKey])) target[lastKey] = [];
+              const arr = target[lastKey];
+              const itemCopy = JSON.parse(JSON.stringify(entry.payload));
+
+              if (!arr.some(x => x && x.id === itemCopy.id)) {
+                arr.unshift(itemCopy);
+
+                // 특수 연동 잔액 복원 (외화통장 / 선불카드 충전 / 양도정산)
+                const pathKey = entry.path.join('.');
+                if (pathKey === 'fxWallet.logs' && Array.isArray(state?.fxWallet?.accounts)) {
+                  const acc = state.fxWallet.accounts.find(a => a.id === itemCopy.accountId);
+                  if (acc) {
+                    const delta = Number(itemCopy.fxAmount) || 0;
+                    acc.balance = itemCopy.mode === 'spend'
+                      ? Number((Number(acc.balance) - delta).toFixed(4))
+                      : Number((Number(acc.balance) + delta).toFixed(4));
+                  }
+                } else if (pathKey === 'budget.prepaidTopups') {
+                  const pms = state?.budget?.paymentMethods || [];
+                  const pm = pms.find(m => m.id === itemCopy.pmId);
+                  if (pm) pm.initialBalance = (Number(pm.initialBalance) || 0) + (Number(itemCopy.amount) || 0);
+                } else if (pathKey === 'hobbyTrade.resale' && itemCopy.depositKey?.startsWith('pm:')) {
+                  const pm = (state?.budget?.paymentMethods || []).find(m => m.id === itemCopy.depositKey.slice(3));
+                  if (pm) pm.initialBalance = (Number(pm.initialBalance) || 0) + (Number(itemCopy.netAmount) || 0);
+                }
+              }
+            }
+          }
+
+          tb.items.splice(idx, 1);
+          if (typeof origSaveState === 'function') origSaveState();
+          prevStateSnap = takeLightSnapshot(state);
+        } finally {
+          window.__skipTrashCapture = false;
+        }
+
+        renderTrashModalList();
+        refreshAllAppViews();
+        if (typeof showToast === 'function') {
+          showToast(`↩ '${entry.title}' 항목이 원래 위치로 복구되었습니다!`);
+        }
+      };
+
+      // 개별 영구 삭제 & 휴지통 비우기
+      window.permanentlyDeleteTrashItem = function (ev, trashId) {
+        if (ev) ev.stopPropagation();
+        const tb = ensureTrashState();
+        tb.items = tb.items.filter(x => x.trashId !== trashId);
+        window.__skipTrashCapture = true;
+        try {
+          if (typeof origSaveState === 'function') origSaveState();
+          prevStateSnap = takeLightSnapshot(state);
+        } finally {
+          window.__skipTrashCapture = false;
+        }
+        renderTrashModalList();
+        updateStartMenuTrashButton();
+      };
+
+      window.emptyAllTrashBin = function () {
+        const tb = ensureTrashState();
+        if (tb.items.length === 0) return;
+        if (!window.confirm(`휴지통에 있는 ${tb.items.length}개의 항목을 지금 모두 영구 삭제할까요?\n(영구 삭제 후에는 복구할 수 없습니다.)`)) return;
+        tb.items = [];
+        window.__skipTrashCapture = true;
+        try {
+          if (typeof origSaveState === 'function') origSaveState();
+          prevStateSnap = takeLightSnapshot(state);
+        } finally {
+          window.__skipTrashCapture = false;
+        }
+        renderTrashModalList();
+        updateStartMenuTrashButton();
+        if (typeof showToast === 'function') showToast('🧹 휴지통을 깨끗하게 비웠습니다.');
+      };
+
+      window.setTrashFilterGroup = function (grp) {
+        activeTrashFilter = grp || 'all';
+        renderTrashModalList();
+      };
+
+      // 8) 휴지통 모달 UI
+      function ensureTrashModalDOM() {
+        if (document.getElementById('os-trash-bin-modal')) return;
+        const modal = document.createElement('div');
+        modal.id = 'os-trash-bin-modal';
+        modal.className = 'hidden fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5 select-text';
+        modal.onclick = (e) => { if (e.target === modal) modal.classList.add('hidden'); };
+        modal.innerHTML = `
+          <div class="os-window w-full max-w-xl rounded-2xl overflow-hidden flex flex-col max-h-[88dvh]" onclick="event.stopPropagation()">
+            <div class="os-window-header px-4 sm:px-5 py-3 flex items-center justify-between">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="text-base">🗑️</span>
+                <div>
+                  <h3 class="text-xs sm:text-sm font-bold">휴지통 · Trash.exe</h3>
+                  <p class="text-[10.5px]" style="color: var(--ink-soft);">복구할 항목을 클릭하세요 · 삭제 후 14일(2주)이 지나면 자동 영구 삭제됩니다</p>
+                </div>
+              </div>
+              <button type="button" onclick="document.getElementById('os-trash-bin-modal').classList.add('hidden')"
+                      class="w-7 h-6 rounded-lg cozy-btn flex items-center justify-center text-xs font-bold">✕</button>
+            </div>
+
+            <div class="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0"
+                 style="background-color: var(--paper-card); border-bottom: 1px solid var(--border-soft);">
+              <div id="trash-filter-chips" class="flex items-center gap-1 overflow-x-auto no-scrollbar"></div>
+              <button type="button" onclick="emptyAllTrashBin()"
+                      class="px-2.5 py-1 rounded-xl cozy-btn text-[11px] font-bold text-rose-500 shrink-0">
+                🧹 휴지통 비우기
+              </button>
+            </div>
+
+            <div id="os-trash-bin-list" class="flex-1 overflow-y-auto p-4 space-y-2"></div>
+          </div>
+        `;
+        document.body.appendChild(modal);
+      }
+
+      function formatDeletedAgo(ts) {
+        const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+        if (diffSec < 60) return '방금 전 삭제';
+        if (diffSec < 3600) return `${Math.floor(diffSec / 60)}분 전 삭제`;
+        if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}시간 전 삭제`;
+        return `${Math.floor(diffSec / 86400)}일 전 삭제`;
+      }
+
+      function formatDaysLeft(ts) {
+        const remainMs = RETENTION_MS - (Date.now() - ts);
+        const days = Math.max(0, Math.ceil(remainMs / 86400000));
+        if (days <= 1) return '⚠️ 오늘 자정쯤 자동삭제';
+        return `${days}일 후 자동삭제`;
+      }
+
+      function renderTrashModalList() {
+        ensureTrashModalDOM();
+        purgeExpiredTrashItems(true);
+
+        const tb = ensureTrashState();
+        const chipsEl = document.getElementById('trash-filter-chips');
+        const listEl = document.getElementById('os-trash-bin-list');
+        if (!listEl || !chipsEl) return;
+
+        const filters = [
+          { id: 'all', label: `전체 (${tb.items.length})` },
+          { id: 'diary', label: '다이어리' },
+          { id: 'budget', label: '가계부·외화' },
+          { id: 'wish', label: '위시·직구' },
+          { id: 'etc', label: '기타 앱' }
+        ];
+
+        chipsEl.innerHTML = filters.map(f => `
+          <button type="button" onclick="setTrashFilterGroup('${f.id}')"
+                  class="px-2.5 py-1 rounded-lg text-xs font-bold shrink-0 ${activeTrashFilter === f.id ? 'accent-pill' : 'cozy-btn'}">
+            ${f.label}
+          </button>
+        `).join('');
+
+        const filtered = activeTrashFilter === 'all'
+          ? tb.items
+          : tb.items.filter(x => x.group === activeTrashFilter);
+
+        if (filtered.length === 0) {
+          listEl.innerHTML = `
+            <div class="py-12 text-center space-y-2">
+              <div class="text-3xl opacity-60">🗑️✨</div>
+              <p class="text-xs sm:text-sm font-bold">휴지통이 깨끗하게 비어 있어요</p>
+              <p class="text-[11px]" style="color: var(--ink-soft);">삭제한 일정·일기·가계부·위시 항목이 이곳에 2주간 보관됩니다.</p>
+            </div>
+          `;
+          return;
+        }
+
+        listEl.innerHTML = filtered.map(item => `
+          <div onclick="restoreTrashItem('${esc(item.trashId)}')"
+               title="클릭하면 원래 위치로 즉시 복구됩니다"
+               class="cozy-card rounded-2xl p-3.5 cursor-pointer transition-all hover:ring-2 hover:ring-[var(--accent)] flex items-center justify-between gap-3 group">
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="px-2 py-0.5 rounded-lg accent-btn text-[10.5px] font-bold">${esc(item.badge)}</span>
+                <span class="text-[10.5px] font-bold" style="color: var(--ink-soft);">${formatDeletedAgo(item.deletedAt)}</span>
+                <span class="text-[10px] px-1.5 py-0.5 rounded cozy-sub-card font-bold tabular-nums" style="color: var(--accent);">
+                  ${formatDaysLeft(item.deletedAt)}
+                </span>
+              </div>
+              <p class="text-xs sm:text-sm font-bold truncate">${esc(item.title)}</p>
+              <p class="text-[11px] truncate" style="color: var(--ink-soft);">${esc(item.sub || '')}</p>
+            </div>
+
+            <div class="flex items-center gap-1.5 shrink-0">
+              <span class="px-2.5 py-1.5 rounded-xl cozy-btn accent-btn text-[11px] font-bold group-hover:scale-105 transition-transform">
+                ↩ 복구
+              </span>
+              <button type="button" onclick="permanentlyDeleteTrashItem(event, '${esc(item.trashId)}')"
+                      class="w-7 h-7 rounded-xl cozy-btn text-xs font-bold text-rose-400 hover:text-rose-600 flex items-center justify-center"
+                      title="지금 영구 삭제">✕</button>
+            </div>
+          </div>
+        `).join('');
+      }
+
+      window.openOsTrashBinModal = function () {
+        if (typeof closePopovers === 'function') closePopovers();
+        ensureTrashModalDOM();
+        renderTrashModalList();
+        document.getElementById('os-trash-bin-modal')?.classList.remove('hidden');
+      };
+
+      // 9) 바탕화면에는 노출하지 않고 [시작] 메뉴 안에만 깔끔하게 버튼 배치
+      function updateStartMenuTrashButton() {
+        document.getElementById('desktop-trash-icon-btn')?.remove();
+
+        const startPopover = document.getElementById('start-menu-popover');
+        if (!startPopover) return;
+
+        let btn = document.getElementById('start-open-trash-btn');
+        if (!btn) {
+          btn = document.createElement('button');
+          btn.id = 'start-open-trash-btn';
+          btn.type = 'button';
+          btn.className = 'w-full py-2 px-3 rounded-xl cozy-btn text-xs font-bold flex items-center justify-between gap-2';
+          btn.onclick = () => openOsTrashBinModal();
+
+          const appsList = document.getElementById('start-menu-apps');
+          if (appsList) appsList.insertAdjacentElement('afterend', btn);
+          else startPopover.appendChild(btn);
+        }
+
+        const cnt = ensureTrashState().items.length;
+        btn.innerHTML = `
+          <span class="flex items-center gap-1.5">
+            <span>🗑️</span>
+            <span>삭제 항목 휴지통</span>
+          </span>
+          <span class="px-2 py-0.5 rounded-full text-[10.5px] font-bold tabular-nums ${cnt > 0 ? 'accent-pill' : 'cozy-sub-card'}">
+            ${cnt > 0 ? `${cnt}개 보관중` : '비어 있음'}
+          </span>
+        `;
+      }
+
+      // 시작 메뉴를 열 때마다 최신 보관 개수 표시
+      ['toggleStartMenu', 'renderStartMenu'].forEach((fnName) => {
+        const orig = window[fnName];
+        if (typeof orig === 'function' && !orig.__trashStartHooked) {
+          window[fnName] = function () {
+            const ret = orig.apply(this, arguments);
+            updateStartMenuTrashButton();
+            return ret;
+          };
+          window[fnName].__trashStartHooked = true;
+        }
+      });
+
+      // 10) saveState 및 전체 교체 함수 안전 후킹
+      const origSaveState = window.saveState;
+      if (typeof origSaveState === 'function' && !origSaveState.__trashBinHooked) {
+        window.saveState = function () {
+          if (!window.__skipTrashCapture && prevStateSnap && typeof state !== 'undefined') {
+            try {
+              const captured = detectDeletedItems(prevStateSnap, state);
+              if (captured) {
+                purgeExpiredTrashItems(false);
+                setTimeout(updateStartMenuTrashButton, 0);
+              }
+            } catch (e) {}
+          }
+          const ret = origSaveState.apply(this, arguments);
+          if (typeof state !== 'undefined') {
+            prevStateSnap = takeLightSnapshot(state);
+          }
+          return ret;
+        };
+        window.saveState.__trashBinHooked = true;
+      }
+
+      // 클라우드 전체 내려받기 / 백업파일 가져오기 / 전체 비우기 시에는 대량 오탐 방지
+      ['syncDownloadStateFromGoogleDrive', 'importFullDiaryBackupFile', 'clearAllRecordsKeepThemeAndProfile'].forEach((fnName) => {
+        const orig = window[fnName];
+        if (typeof orig === 'function' && !orig.__trashSkipHooked) {
+          window[fnName] = async function () {
+            window.__skipTrashCapture = true;
+            try {
+              const res = await orig.apply(this, arguments);
+              purgeExpiredTrashItems(false);
+              prevStateSnap = takeLightSnapshot(state);
+              updateStartMenuTrashButton();
+              return res;
+            } finally {
+              window.__skipTrashCapture = false;
+            }
+          };
+          window[fnName].__trashSkipHooked = true;
+        }
+      });
+
+      function bootTrashBinPatch() {
+        purgeExpiredTrashItems(true);
+        prevStateSnap = takeLightSnapshot(state);
+        updateStartMenuTrashButton();
+
+        setInterval(() => purgeExpiredTrashItems(true), 60 * 60 * 1000);
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') purgeExpiredTrashItems(true);
+        });
+      }
+
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootTrashBinPatch);
+      else bootTrashBinPatch();
+    })();
+
+    // ==================== [다이어리 패치 v2] 먼슬리 기간 일정 설정 & 주별 연속 막대 중앙 일정명 표시 ====================
+    (function applyMonthlyMultiDayEventsPatch() {
+      let pendingNewEventRange = null;
+      let isRenderingMultiDayDOM = false;
+
+      const esc = (s) => (typeof escapeHtml === 'function'
+        ? escapeHtml(String(s ?? ''))
+        : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
+
+      // 로컬 타임존 안전 날짜 헬퍼
+      function parseYmd(ymd) {
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || ''));
+        if (!m) return null;
+        return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+      }
+
+      function formatYmd(d) {
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      }
+
+      function addDaysYmd(ymd, delta) {
+        const d = parseYmd(ymd);
+        if (!d) return '';
+        d.setDate(d.getDate() + delta);
+        return formatYmd(d);
+      }
+
+      function diffDaysYmd(startYmd, endYmd) {
+        const s = parseYmd(startYmd);
+        const e = parseYmd(endYmd);
+        if (!s || !e) return 0;
+        return Math.round((e.getTime() - s.getTime()) / 86400000);
+      }
+
+      function isMultiDayEvent(ev) {
+        return Boolean(ev && ev.date && ev.endDate && ev.endDate > ev.date);
+      }
+
+      function isRepeatYearly(ev) {
+        return Boolean(ev && (ev.repeatYearly || ev.repeat || ev.yearly));
+      }
+
+      function getEventCategoryColor(ev) {
+        const cats = Array.isArray(state?.categories) ? state.categories : [];
+        const cid = ev?.catId ?? ev?.categoryId ?? ev?.category;
+        const found = cats.find(c => String(c.id) === String(cid) || c.name === cid);
+        return found?.color || ev?.color || '#FCE8E2';
+      }
+
+      // 특정 날짜(dateKey)에 해당 일정이 포함되는지 판별 (당일 / 기간 / 매년반복 모두 지원)
+      function doesEventCoverDate(ev, dateKey) {
+        if (!ev || !ev.date || !dateKey) return false;
+        const multi = isMultiDayEvent(ev);
+        const yearly = isRepeatYearly(ev);
+
+        if (!multi) {
+          return yearly ? ev.date.slice(5) === dateKey.slice(5) : ev.date === dateKey;
+        }
+
+        if (!yearly) {
+          return dateKey >= ev.date && dateKey <= ev.endDate;
+        }
+
+        const span = Math.min(365, Math.max(0, diffDaysYmd(ev.date, ev.endDate)));
+        const targetYear = Number(dateKey.slice(0, 4));
+        const mmdd = ev.date.slice(5);
+
+        for (const yr of [targetYear - 1, targetYear]) {
+          const occStart = `${yr}-${mmdd}`;
+          const occEnd = addDaysYmd(occStart, span);
+          if (occEnd && dateKey >= occStart && dateKey <= occEnd) return true;
+        }
+        return false;
+      }
+
+      // 1) 전용 CSS 주입 (단일 연속 막대 & 중앙 일정명 잘림 완벽 방지)
+      function injectMultiDayStyles() {
+        let st = document.getElementById('multiday-event-patch-styles');
+        if (!st) {
+          st = document.createElement('style');
+          st.id = 'multiday-event-patch-styles';
+          document.head.appendChild(st);
+        }
+        st.textContent = `
+          #desktop-root .md-events-lane-wrap,
+          #desktop-root .md-bar-slot {
+            overflow: visible !important;
+            min-width: 0 !important;
+          }
+          #desktop-root .md-bar-slot {
+            position: relative !important;
+            width: 100% !important;
+            padding: 0 !important;
+            margin: 0 !important;
+            background: transparent !important;
+          }
+          #desktop-root .md-span-full-bar {
+            position: relative !important;
+            z-index: 30 !important;
+            display: flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            text-align: center !important;
+            box-sizing: border-box !important;
+            white-space: nowrap !important;
+            overflow: hidden !important;
+            text-overflow: ellipsis !important;
+            pointer-events: none !important;
+            color: #2E231D !important;
+            font-weight: 600 !important;
+          }
+          #desktop-root .md-span-full-bar.cap-start {
+            border-left: 2.5px solid rgba(59, 48, 42, 0.28) !important;
+          }
+          #desktop-root .md-span-full-bar > span {
+            display: block !important;
+            max-width: 100% !important;
+            padding: 0 6px !important;
+            overflow: hidden !important;
+            text-overflow: ellipsis !important;
+            white-space: nowrap !important;
+            color: #2E231D !important;
+          }
+          #desktop-root .md-bar-spacer {
+            visibility: hidden !important;
+            pointer-events: none !important;
+            user-select: none !important;
+            background: transparent !important;
+          }
+        `;
+      }
+
+      // 2) 일정 추가 모달(#event-modal)에 [종료 날짜(선택)] UI 주입
+      function upgradeEventModalRangeUI() {
+        const startInp = document.getElementById('event-date-input');
+        if (!startInp || document.getElementById('event-end-date-input')) return;
+
+        const dateWrap = startInp.parentElement;
+        if (!dateWrap) return;
+
+        const labelEl = dateWrap.querySelector('label');
+        if (labelEl) labelEl.textContent = '시작 날짜';
+
+        const gridWrap = document.createElement('div');
+        gridWrap.className = 'space-y-1.5';
+
+        const twoCol = document.createElement('div');
+        twoCol.className = 'grid grid-cols-1 sm:grid-cols-2 gap-2';
+
+        dateWrap.parentElement.insertBefore(gridWrap, dateWrap);
+        twoCol.appendChild(dateWrap);
+
+        const endWrap = document.createElement('div');
+        endWrap.innerHTML = `
+          <div class="flex items-center justify-between mb-1">
+            <label class="block text-[11px] font-bold" style="color: var(--ink-soft);">종료 날짜 (선택 · 비우면 당일)</label>
+            <button type="button" id="event-end-clear-btn" onclick="clearEventEndDateInput()"
+                    class="hidden text-[10px] font-bold underline" style="color: var(--accent);">당일로 초기화</button>
+          </div>
+          <input id="event-end-date-input" type="date" onchange="updateEventRangeHint()"
+                 class="w-full px-3 py-1.5 rounded-lg theme-input text-xs font-bold" />
+        `;
+        twoCol.appendChild(endWrap);
+
+        const hintEl = document.createElement('p');
+        hintEl.id = 'event-range-live-hint';
+        hintEl.className = 'text-[11px] font-bold px-0.5';
+        hintEl.style.color = 'var(--ink-soft)';
+        hintEl.textContent = '종료 날짜를 비워두면 시작 날짜 하루에만 등록됩니다.';
+
+        gridWrap.appendChild(twoCol);
+        gridWrap.appendChild(hintEl);
+      }
+
+      window.clearEventEndDateInput = function () {
+        const endInp = document.getElementById('event-end-date-input');
+        if (endInp) endInp.value = '';
+        updateEventRangeHint();
+      };
+
+      window.updateEventRangeHint = function () {
+        const startInp = document.getElementById('event-date-input');
+        const endInp = document.getElementById('event-end-date-input');
+        const clearBtn = document.getElementById('event-end-clear-btn');
+        const hintEl = document.getElementById('event-range-live-hint');
+        if (!startInp || !endInp || !hintEl) return;
+
+        const sVal = startInp.value || '';
+        if (sVal) endInp.min = sVal;
+
+        if (endInp.value && sVal && endInp.value < sVal) {
+          endInp.value = sVal;
+        }
+
+        const eVal = endInp.value || '';
+        const isRange = Boolean(sVal && eVal && eVal > sVal);
+        clearBtn?.classList.toggle('hidden', !eVal);
+
+        if (!isRange) {
+          hintEl.style.color = 'var(--ink-soft)';
+          hintEl.textContent = '종료 날짜를 비워두면 시작 날짜 하루에만 등록됩니다.';
+        } else {
+          const days = diffDaysYmd(sVal, eVal) + 1;
+          hintEl.style.color = 'var(--accent)';
+          hintEl.textContent = `✨ 총 ${days}일간 일정 (${sVal.slice(5).replace('-', '.')} ~ ${eVal.slice(5).replace('-', '.')})`;
+        }
+      };
+
+      // 모달 내 기존 일정의 기간 표시 배지 및 기간 수정 지원
+      window.promptEditEventPeriod = function (eventId) {
+        const ev = (state?.events || []).find(x => String(x.id) === String(eventId));
+        if (!ev) return;
+        const curEnd = ev.endDate && ev.endDate > ev.date ? ev.endDate : ev.date;
+        const nextEnd = window.prompt(
+          `'${ev.title}' 일정의 종료 날짜를 입력해 주세요 (YYYY-MM-DD)\n· 시작 날짜: ${ev.date}\n· 비우거나 시작 날짜와 같게 적으면 당일 일정으로 바뀝니다.`,
+          curEnd
+        );
+        if (nextEnd === null) return;
+        const trimmed = nextEnd.trim();
+        if (!trimmed || trimmed === ev.date) {
+          delete ev.endDate;
+        } else if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed) && trimmed > ev.date) {
+          ev.endDate = trimmed;
+        } else {
+          if (typeof showToast === 'function') showToast('시작 날짜 이후의 YYYY-MM-DD 형식으로 입력해 주세요.');
+          return;
+        }
+
+        if (typeof saveState === 'function') saveState();
+        const curModalDate = document.getElementById('event-date-input')?.value;
+        if (curModalDate && typeof changeEventModalDate === 'function') changeEventModalDate(curModalDate);
+        if (typeof renderDiary === 'function') renderDiary();
+        if (typeof renderMiniCalWidget === 'function') renderMiniCalWidget();
+        if (typeof showToast === 'function') showToast('📅 일정 기간이 수정되었습니다!');
+      };
+
+      function enhanceEventModalList() {
+        const listEl = document.getElementById('event-modal-list');
+        const modalDate = document.getElementById('event-date-input')?.value || '';
+        if (!listEl || !modalDate) return;
+
+        const matchingMulti = (state?.events || []).filter(ev => isMultiDayEvent(ev) && doesEventCoverDate(ev, modalDate));
+
+        matchingMulti.forEach((ev) => {
+          const idStr = String(ev.id);
+          const existingRow = Array.from(listEl.children).find(ch => (ch.innerHTML || '').includes(idStr));
+          const rangeText = `${ev.date.slice(5).replace('-', '.')}~${ev.endDate.slice(5).replace('-', '.')}`;
+
+          if (existingRow) {
+            if (!existingRow.querySelector('.md-period-chip')) {
+              const chip = document.createElement('button');
+              chip.type = 'button';
+              chip.className = 'md-period-chip px-1.5 py-0.5 rounded cozy-card text-[10px] font-bold tabular-nums shrink-0';
+              chip.style.color = 'var(--accent)';
+              chip.title = '클릭하여 기간 수정';
+              chip.textContent = `📅 ${rangeText}`;
+              chip.onclick = (e) => { e.stopPropagation(); promptEditEventPeriod(ev.id); };
+              existingRow.insertBefore(chip, existingRow.lastElementChild);
+            }
+          } else {
+            if (listEl.children.length === 1 && !(listEl.firstElementChild.innerHTML || '').includes('button')) {
+              listEl.innerHTML = '';
+            }
+            const row = document.createElement('div');
+            row.className = 'p-2.5 rounded-xl cozy-sub-card flex items-center justify-between gap-2 text-xs';
+            row.innerHTML = `
+              <div class="flex items-center gap-2 min-w-0 flex-1">
+                <span class="w-3 h-3 rounded-full shrink-0" style="background-color:${getEventCategoryColor(ev)}; border:1px solid rgba(0,0,0,0.08);"></span>
+                <span class="font-bold truncate">${esc(ev.title)}</span>
+              </div>
+              <button type="button" onclick="promptEditEventPeriod('${esc(ev.id)}')"
+                      class="md-period-chip px-1.5 py-0.5 rounded cozy-card text-[10px] font-bold tabular-nums shrink-0"
+                      style="color: var(--accent);">📅 ${esc(rangeText)}</button>
+              <button type="button" onclick="removeMultiDayEventFromModal('${esc(ev.id)}')"
+                      class="text-red-400 hover:text-red-600 px-1 font-bold shrink-0">✕</button>
+            `;
+            listEl.appendChild(row);
+          }
+        });
+
+        (state?.events || []).filter(ev => !isMultiDayEvent(ev) && doesEventCoverDate(ev, modalDate)).forEach((ev) => {
+          const idStr = String(ev.id);
+          const existingRow = Array.from(listEl.children).find(ch => (ch.innerHTML || '').includes(idStr));
+          if (existingRow && !existingRow.querySelector('.md-period-chip')) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'md-period-chip px-1.5 py-0.5 rounded cozy-btn text-[10px] font-bold opacity-70 hover:opacity-100 shrink-0';
+            chip.title = '클릭하여 종료 날짜(기간) 설정';
+            chip.textContent = '기간+';
+            chip.onclick = (e) => { e.stopPropagation(); promptEditEventPeriod(ev.id); };
+            existingRow.insertBefore(chip, existingRow.lastElementChild);
+          }
+        });
+      }
+
+      window.removeMultiDayEventFromModal = function (eventId) {
+        if (typeof deleteEvent === 'function') {
+          deleteEvent(eventId);
+          return;
+        }
+        if (!Array.isArray(state?.events)) return;
+        state.events = state.events.filter(e => String(e.id) !== String(eventId));
+        if (typeof saveState === 'function') saveState();
+        const curModalDate = document.getElementById('event-date-input')?.value;
+        if (curModalDate && typeof changeEventModalDate === 'function') changeEventModalDate(curModalDate);
+        if (typeof renderDiary === 'function') renderDiary();
+        if (typeof renderMiniCalWidget === 'function') renderMiniCalWidget();
+      };
+
+      // 3) 달력 셀에서 날짜('YYYY-MM-DD') 추출
+      function extractDirectDateFromCell(cell) {
+        if (!cell) return '';
+        if (cell.dataset?.date) return cell.dataset.date;
+        const attrs = [cell.getAttribute('data-date'), cell.getAttribute('onclick')];
+        for (const a of attrs) {
+          const m = a && a.match(/(\d{4}-\d{2}-\d{2})/);
+          if (m) return m[1];
+        }
+        const sub = cell.querySelector('[onclick*="-"], [data-date]');
+        if (sub) {
+          const raw = sub.getAttribute('data-date') || sub.getAttribute('onclick') || '';
+          const m = raw.match(/(\d{4}-\d{2}-\d{2})/);
+          if (m) return m[1];
+        }
+        return '';
+      }
+
+      // 셀이 스택 컨텍스트를 만들거나 내부 요소를 자르지 않도록 정리
+      function prepareCalendarCellForSpan(cell) {
+        const clsList = Array.from(cell.classList);
+        const opCls = clsList.find(c => /^opacity-\d+$/.test(c));
+        if (opCls) {
+          cell.classList.remove(opCls);
+          if (cell.firstElementChild) cell.firstElementChild.classList.add(opCls);
+        }
+        if (cell.style.opacity && Number(cell.style.opacity) < 1) {
+          const prevOp = cell.style.opacity;
+          cell.style.opacity = '';
+          if (cell.firstElementChild) cell.firstElementChild.style.opacity = prevOp;
+        }
+        cell.classList.remove('overflow-hidden', 'overflow-x-hidden', 'overflow-y-hidden');
+        cell.style.setProperty('overflow', 'visible', 'important');
+        cell.style.setProperty('padding-left', '0px', 'important');
+        cell.style.setProperty('padding-right', '0px', 'important');
+        cell.style.setProperty('isolation', 'auto', 'important');
+        cell.style.setProperty('transform', 'none', 'important');
+        cell.style.setProperty('filter', 'none', 'important');
+        cell.style.setProperty('z-index', 'auto', 'important');
+      }
+
+      // 4) 먼슬리 달력 & 바탕화면 미니달력 주별(7칸) 단일 연속 막대 + 중앙 라벨 렌더러
+      function renderMultiDayBarsInCells(cells, barClass, maxVisibleLanes) {
+        if (!cells || cells.length < 7) return;
+        const allEvents = Array.isArray(state?.events) ? state.events : [];
+
+        for (let wStart = 0; wStart + 7 <= cells.length; wStart += 7) {
+          const weekCells = cells.slice(wStart, wStart + 7);
+          const weekDates = weekCells.map(c => extractDirectDateFromCell(c));
+
+          if (weekDates.every(d => !d)) continue;
+
+          // 셀 간 경계선(1px 보더/갭) 폭 측정
+          let stepBorderPx = 1;
+          const r0 = weekCells[0].getBoundingClientRect();
+          const r1 = weekCells[1].getBoundingClientRect();
+          if (r0.width > 0 && r1.width > 0 && weekCells[0].clientWidth > 0) {
+            stepBorderPx = Math.max(0, Math.round((r1.left - r0.left) - weekCells[0].clientWidth));
+          }
+
+          // 이번 주(7칸)에 걸치는 일정 구간 수집
+          const segments = [];
+          allEvents.forEach((ev, orderIdx) => {
+            if (!ev || !ev.date) return;
+            let runStart = -1;
+            for (let col = 0; col <= 7; col++) {
+              const matched = col < 7 && weekDates[col] && doesEventCoverDate(ev, weekDates[col]);
+              if (matched && runStart === -1) {
+                runStart = col;
+              } else if (!matched && runStart !== -1) {
+                const runEnd = col - 1;
+                const multi = isMultiDayEvent(ev);
+                const startDateKey = weekDates[runStart];
+                const endDateKey = weekDates[runEnd];
+                segments.push({
+                  ev,
+                  orderIdx,
+                  startCol: runStart,
+                  endCol: runEnd,
+                  spanCols: runEnd - runStart + 1,
+                  isMulti: multi,
+                  color: getEventCategoryColor(ev),
+                  continuesLeft: multi && Boolean(doesEventCoverDate(ev, addDaysYmd(startDateKey, -1))),
+                  continuesRight: multi && Boolean(doesEventCoverDate(ev, addDaysYmd(endDateKey, 1)))
+                });
+                runStart = -1;
+              }
+            }
+          });
+
+          // 긴 기간 일정을 위쪽 줄(lane)에 먼저 배정
+          segments.sort((a, b) => {
+            if (a.isMulti !== b.isMulti) return a.isMulti ? -1 : 1;
+            if (a.startCol !== b.startCol) return a.startCol - b.startCol;
+            if (b.spanCols !== a.spanCols) return b.spanCols - a.spanCols;
+            return a.orderIdx - b.orderIdx;
+          });
+
+          // 주간 레인(줄) 배정
+          const lanes = [];
+          segments.forEach((seg) => {
+            let assigned = -1;
+            for (let l = 0; l < lanes.length; l++) {
+              let free = true;
+              for (let c = seg.startCol; c <= seg.endCol; c++) {
+                if (lanes[l][c]) { free = false; break; }
+              }
+              if (free) { assigned = l; break; }
+            }
+            if (assigned === -1) {
+              assigned = lanes.length;
+              lanes.push(new Array(7).fill(null));
+            }
+            for (let c = seg.startCol; c <= seg.endCol; c++) {
+              lanes[assigned][c] = seg;
+            }
+            seg.lane = assigned;
+          });
+
+          // 각 날짜 칸에 레인별 막대 렌더링
+          weekCells.forEach((cell, col) => {
+            const dk = weekDates[col];
+            if (!dk) return;
+
+            prepareCalendarCellForSpan(cell);
+
+            // 기존 기본 이벤트 막대 정리
+            cell.querySelectorAll('.md-events-lane-wrap').forEach(el => el.remove());
+            const oldBars = Array.from(cell.querySelectorAll('.monthly-event-bar'));
+            let hostContainer = null;
+            if (oldBars.length > 0) {
+              const parent = oldBars[0].parentElement;
+              if (parent && parent !== cell && parent !== cell.firstElementChild) {
+                hostContainer = parent;
+                hostContainer.innerHTML = '';
+              } else {
+                oldBars.forEach(b => b.remove());
+              }
+            }
+            // 기존 '+N' 초과 표시 정리
+            Array.from(cell.children).forEach((ch, idx) => {
+              if (idx === 0) return;
+              if (ch !== hostContainer && /^\+\d+/.test((ch.textContent || '').trim())) {
+                ch.remove();
+              }
+            });
+
+            if (!hostContainer) {
+              hostContainer = document.createElement('div');
+              hostContainer.className = 'md-events-lane-wrap w-full space-y-0.5 mt-0.5';
+              cell.appendChild(hostContainer);
+            } else {
+              // 기존 컨테이너의 overflow-hidden을 반드시 제거해 다중일 라벨 잘림 방지!
+              hostContainer.classList.remove('space-y-1', 'overflow-hidden', 'overflow-x-hidden', 'overflow-y-hidden');
+              hostContainer.classList.add('md-events-lane-wrap', 'space-y-0.5', 'w-full');
+            }
+            hostContainer.style.setProperty('overflow', 'visible', 'important');
+            hostContainer.style.setProperty('padding-left', '0px', 'important');
+            hostContainer.style.setProperty('padding-right', '0px', 'important');
+
+            let lastUsedLane = -1;
+            for (let l = 0; l < lanes.length; l++) {
+              if (lanes[l][col]) lastUsedLane = l;
+            }
+            if (lastUsedLane === -1) return;
+
+            const renderUpTo = Math.min(lastUsedLane, maxVisibleLanes - 1);
+
+            for (let l = 0; l <= renderUpTo; l++) {
+              const seg = lanes[l][col];
+
+              if (!seg) {
+                // 아래 줄 막대 수평 정렬 유지용 투명 스페이서
+                const emptySpacer = document.createElement('div');
+                emptySpacer.className = `monthly-event-bar ${barClass} md-bar-spacer`;
+                emptySpacer.innerHTML = '&nbsp;';
+                hostContainer.appendChild(emptySpacer);
+                continue;
+              }
+
+              if (!seg.isMulti) {
+                // 하루짜리 당일 일정: 해당 날짜 칸에만 표시
+                const singleBar = document.createElement('div');
+                singleBar.className = `monthly-event-bar ${barClass}`;
+                singleBar.style.backgroundColor = seg.color;
+                singleBar.textContent = seg.ev.title || '일정';
+                hostContainer.appendChild(singleBar);
+              } else if (col === seg.startCol) {
+                // 2일 이상 기간 일정의 이번 주 시작 칸:
+                // 끝 칸까지 하나로 이어진 단일 색 막대 안에 일정명을 정중앙 정렬!
+                const extraPx = (seg.spanCols - 1) * stepBorderPx;
+                const widthExpr = seg.spanCols > 1
+                  ? `calc(${seg.spanCols * 100}% + ${extraPx}px)`
+                  : '100%';
+                const showStartCap = !seg.continuesLeft;
+
+                const barSlot = document.createElement('div');
+                barSlot.className = 'md-bar-slot';
+
+                const fullBar = document.createElement('div');
+                fullBar.className = `monthly-event-bar ${barClass} md-span-full-bar${showStartCap ? ' cap-start' : ''}`;
+                fullBar.style.width = widthExpr;
+                fullBar.style.backgroundColor = seg.color;
+
+                const titleSpan = document.createElement('span');
+                titleSpan.textContent = seg.ev.title || '일정';
+                fullBar.appendChild(titleSpan);
+
+                barSlot.appendChild(fullBar);
+                hostContainer.appendChild(barSlot);
+              } else {
+                // 기간 일정의 중간·끝 칸: 높이만 맞춰주고 위의 단일 연속 막대가 그대로 지나가게 비워둠
+                const holdSpacer = document.createElement('div');
+                holdSpacer.className = `monthly-event-bar ${barClass} md-bar-spacer`;
+                holdSpacer.innerHTML = '&nbsp;';
+                hostContainer.appendChild(holdSpacer);
+              }
+            }
+
+            // 레인 제한 초과 시 +N 표시
+            if (lastUsedLane >= maxVisibleLanes) {
+              let hiddenCnt = 0;
+              for (let l = maxVisibleLanes; l < lanes.length; l++) {
+                if (lanes[l][col]) hiddenCnt++;
+              }
+              if (hiddenCnt > 0) {
+                const moreEl = document.createElement('div');
+                moreEl.className = 'text-[9px] font-bold px-1 leading-tight';
+                moreEl.style.color = 'var(--ink-soft)';
+                moreEl.textContent = `+${hiddenCnt}`;
+                hostContainer.appendChild(moreEl);
+              }
+            }
+          });
+        }
+      }
+
+      function refreshAllCalendarMultiDayViews() {
+        if (isRenderingMultiDayDOM) return;
+        isRenderingMultiDayDOM = true;
+        try {
+          const diaryContent = document.getElementById('diary-content');
+          if (diaryContent) {
+            const monthlyCells = Array.from(diaryContent.querySelectorAll('.diary-monthly-cell'));
+            if (monthlyCells.length >= 7) {
+              renderMultiDayBarsInCells(monthlyCells, 'diary-event-bar', 8);
+            }
+          }
+          const minical = document.getElementById('desk-widget-minical');
+          if (minical) {
+            const miniCells = Array.from(minical.querySelectorAll('.minical-day-cell'));
+            if (miniCells.length >= 7) {
+              renderMultiDayBarsInCells(miniCells, 'minical-event-bar', 3);
+            }
+          }
+        } finally {
+          isRenderingMultiDayDOM = false;
+        }
+      }
+
+      // 5) 기존 날짜별 일정 조회·저장·렌더링 함수와 연결
+      if (typeof window.getEventsForDate === 'function' && !window.getEventsForDate.__multiDayHooked) {
+        const origGetEvents = window.getEventsForDate;
+        window.getEventsForDate = function (dateKey) {
+          const base = origGetEvents.apply(this, arguments) || [];
+          const seen = new Set(base.map(e => String(e.id)));
+          (state?.events || []).forEach((ev) => {
+            if (isMultiDayEvent(ev) && !seen.has(String(ev.id)) && doesEventCoverDate(ev, dateKey)) {
+              base.push(ev);
+              seen.add(String(ev.id));
+            }
+          });
+          return base;
+        };
+        window.getEventsForDate.__multiDayHooked = true;
+      }
+
+      if (typeof window.saveState === 'function' && !window.saveState.__multiDayPreHooked) {
+        const prevSave = window.saveState;
+        window.saveState = function () {
+          if (pendingNewEventRange && Array.isArray(state?.events)) {
+            const { endVal, beforeIds } = pendingNewEventRange;
+            state.events.forEach((ev) => {
+              if (ev && !beforeIds.has(String(ev.id))) {
+                if (endVal && ev.date && endVal > ev.date) {
+                  ev.endDate = endVal;
+                }
+              }
+            });
+            pendingNewEventRange = null;
+          }
+          return prevSave.apply(this, arguments);
+        };
+        window.saveState.__multiDayPreHooked = true;
+      }
+
+      if (typeof window.saveNewEvent === 'function' && !window.saveNewEvent.__multiDayHooked) {
+        const origSaveNewEvent = window.saveNewEvent;
+        window.saveNewEvent = function () {
+          const startVal = document.getElementById('event-date-input')?.value || '';
+          const endVal = document.getElementById('event-end-date-input')?.value || '';
+          const beforeIds = new Set((state?.events || []).map(e => String(e.id)));
+
+          pendingNewEventRange = {
+            startVal,
+            endVal: (endVal && startVal && endVal > startVal) ? endVal : '',
+            beforeIds
+          };
+
+          const ret = origSaveNewEvent.apply(this, arguments);
+          pendingNewEventRange = null;
+
+          clearEventEndDateInput();
+          enhanceEventModalList();
+          refreshAllCalendarMultiDayViews();
+          return ret;
+        };
+        window.saveNewEvent.__multiDayHooked = true;
+      }
+
+      ['openEventModal', 'changeEventModalDate', 'deleteEvent'].forEach((fnName) => {
+        const orig = window[fnName];
+        if (typeof orig === 'function' && !orig.__multiDayHooked) {
+          window[fnName] = function () {
+            const ret = orig.apply(this, arguments);
+            upgradeEventModalRangeUI();
+            if (fnName === 'openEventModal') clearEventEndDateInput();
+            else updateEventRangeHint();
+            enhanceEventModalList();
+            refreshAllCalendarMultiDayViews();
+            return ret;
+          };
+          window[fnName].__multiDayHooked = true;
+        }
+      });
+
+      ['renderDiary', 'renderMonthly', 'renderMiniCalWidget', 'renderDesktopWidgets'].forEach((fnName) => {
+        const orig = window[fnName];
+        if (typeof orig === 'function' && !orig.__multiDayViewHooked) {
+          window[fnName] = function () {
+            const ret = orig.apply(this, arguments);
+            refreshAllCalendarMultiDayViews();
+            return ret;
+          };
+          window[fnName].__multiDayViewHooked = true;
+        }
+      });
+
+      function bootMultiDayPatch() {
+        injectMultiDayStyles();
+        upgradeEventModalRangeUI();
+        refreshAllCalendarMultiDayViews();
+
+        const diaryEl = document.getElementById('diary-content');
+        if (diaryEl) {
+          new MutationObserver(() => {
+            if (!isRenderingMultiDayDOM) refreshAllCalendarMultiDayViews();
+          }).observe(diaryEl, { childList: true });
+        }
+      }
+
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootMultiDayPatch);
+      else bootMultiDayPatch();
+    })();
+
 
   </script>
 </body>
