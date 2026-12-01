@@ -30962,6 +30962,931 @@
       else bootStep3();
     })();
 
+    // ==================== [커스텀 패치 A] 내 배경화면 사진 업로드 & TTF/OTF 폰트 파일 업로드 ====================
+    (function applyCustomWallpaperAndFontUploadPatch() {
+      const DB_NAME = 'CozyCustomAssetsDB_v1';
+      const STORE_NAME = 'assets';
+      let dbPromise = null;
+      let currentWallpaperUrl = '';
+      const loadedFontFaces = new Set();
+
+      const esc = (s) => (typeof escapeHtml === 'function'
+        ? escapeHtml(String(s ?? ''))
+        : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
+
+      function openAssetsDB() {
+        if (dbPromise) return dbPromise;
+        dbPromise = new Promise((resolve, reject) => {
+          const req = indexedDB.open(DB_NAME, 1);
+          req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains(STORE_NAME)) {
+              db.createObjectStore(STORE_NAME);
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        return dbPromise;
+      }
+
+      async function idbSet(key, val) {
+        const db = await openAssetsDB();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).put(val, key);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => reject(tx.error);
+        });
+      }
+
+      async function idbGet(key) {
+        const db = await openAssetsDB();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const req = tx.objectStore(STORE_NAME).get(key);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+      }
+
+      async function idbDel(key) {
+        const db = await openAssetsDB();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).delete(key);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => reject(tx.error);
+        });
+      }
+
+      function ensureCustomLookState() {
+        if (typeof state === 'undefined' || !state) return {};
+        if (!state.customLook || typeof state.customLook !== 'object') {
+          state.customLook = {
+            usePhotoWallpaper: false,
+            hasSavedPhoto: false,
+            wallpaperFit: 'cover', // 'cover' | 'contain' | 'repeat'
+            wallpaperDim: 0,       // -40(어둡게) ~ +40(밝게 크림베일)
+            wallpaperBlur: 0,      // 0 ~ 8px
+            activeCustomFontId: '',
+            uploadedFonts: []      // [{ id, name, family }]
+          };
+        }
+        if (!Array.isArray(state.customLook.uploadedFonts)) state.customLook.uploadedFonts = [];
+        return state.customLook;
+      }
+
+      // 전용 스타일 태그 생성 (커스텀 배경 오버레이 & 커스텀 폰트 전역 적용)
+      function ensureCustomLookStyleTag() {
+        let st = document.getElementById('custom-wallpaper-font-style');
+        if (!st) {
+          st = document.createElement('style');
+          st.id = 'custom-wallpaper-font-style';
+          document.head.appendChild(st);
+        }
+        const look = ensureCustomLookState();
+        const activeFont = look.uploadedFonts.find(f => f.id === look.activeCustomFontId);
+
+        let css = `
+          #custom-wallpaper-photo-layer {
+            position: absolute;
+            inset: 0;
+            z-index: 0;
+            pointer-events: none;
+            background-position: center center;
+            transition: opacity 0.2s ease, filter 0.2s ease;
+          }
+          #custom-wallpaper-tint-layer {
+            position: absolute;
+            inset: 0;
+            z-index: 0;
+            pointer-events: none;
+          }
+        `;
+
+        if (activeFont) {
+          css += `
+            body.has-user-uploaded-font,
+            body.has-user-uploaded-font input,
+            body.has-user-uploaded-font textarea,
+            body.has-user-uploaded-font select,
+            body.has-user-uploaded-font button {
+              font-family: '${activeFont.family}', 'Pretendard', sans-serif !important;
+            }
+          `;
+        }
+        st.textContent = css;
+      }
+
+      // ================= 1. 커스텀 배경화면 렌더링 & 업로드 =================
+      async function applyCustomWallpaperVisual() {
+        ensureCustomLookStyleTag();
+        const root = document.getElementById('desktop-root');
+        if (!root) return;
+        const look = ensureCustomLookState();
+
+        let photoLayer = document.getElementById('custom-wallpaper-photo-layer');
+        let tintLayer = document.getElementById('custom-wallpaper-tint-layer');
+
+        if (!look.usePhotoWallpaper) {
+          photoLayer?.remove();
+          tintLayer?.remove();
+          return;
+        }
+
+        if (!currentWallpaperUrl) {
+          const savedBlobOrData = await idbGet('user_wallpaper_blob');
+          if (!savedBlobOrData) {
+            look.usePhotoWallpaper = false;
+            look.hasSavedPhoto = false;
+            return;
+          }
+          currentWallpaperUrl = typeof savedBlobOrData === 'string'
+            ? savedBlobOrData
+            : URL.createObjectURL(savedBlobOrData);
+        }
+
+        if (!photoLayer) {
+          photoLayer = document.createElement('div');
+          photoLayer.id = 'custom-wallpaper-photo-layer';
+          root.prepend(photoLayer);
+        }
+        if (!tintLayer) {
+          tintLayer = document.createElement('div');
+          tintLayer.id = 'custom-wallpaper-tint-layer';
+          photoLayer.insertAdjacentElement('afterend', tintLayer);
+        }
+
+        photoLayer.style.backgroundImage = `url("${currentWallpaperUrl}")`;
+        if (look.wallpaperFit === 'contain') {
+          photoLayer.style.backgroundSize = 'contain';
+          photoLayer.style.backgroundRepeat = 'no-repeat';
+          photoLayer.style.backgroundColor = 'var(--desk-bg-1)';
+        } else if (look.wallpaperFit === 'repeat') {
+          photoLayer.style.backgroundSize = '280px auto';
+          photoLayer.style.backgroundRepeat = 'repeat';
+        } else {
+          photoLayer.style.backgroundSize = 'cover';
+          photoLayer.style.backgroundRepeat = 'no-repeat';
+        }
+
+        const blurPx = Number(look.wallpaperBlur) || 0;
+        photoLayer.style.filter = blurPx > 0 ? `blur(${blurPx}px)` : 'none';
+        photoLayer.style.transform = blurPx > 0 ? 'scale(1.03)' : 'none';
+
+        const dim = Number(look.wallpaperDim) || 0;
+        if (dim > 0) {
+          tintLayer.style.backgroundColor = `rgba(255, 250, 244, ${(dim / 100).toFixed(2)})`;
+        } else if (dim < 0) {
+          tintLayer.style.backgroundColor = `rgba(25, 20, 18, ${(Math.abs(dim) / 100).toFixed(2)})`;
+        } else {
+          tintLayer.style.backgroundColor = 'transparent';
+        }
+      }
+
+      // 고화질 유지 + 용량 최적화 압축 (최대 2200px WebP, GIF는 원본 애니메이션 유지!)
+      async function compressWallpaperFile(file) {
+        if (/gif/i.test(file.type)) return file; // 움직이는 움짤(GIF) 배경화면도 그대로 지원!
+        return new Promise((resolve) => {
+          const img = new Image();
+          const tmpUrl = URL.createObjectURL(file);
+          img.onload = () => {
+            URL.revokeObjectURL(tmpUrl);
+            const maxSide = 2200;
+            let { width, height } = img;
+            if (width > maxSide || height > maxSide) {
+              const ratio = Math.min(maxSide / width, maxSide / height);
+              width = Math.round(width * ratio);
+              height = Math.round(height * ratio);
+            }
+            const cvs = document.createElement('canvas');
+            cvs.width = width;
+            cvs.height = height;
+            const ctx = cvs.getContext('2d');
+            ctx.drawImage(img, 0, 0, width, height);
+            cvs.toBlob((blob) => resolve(blob || file), 'image/webp', 0.88);
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(tmpUrl);
+            resolve(file);
+          };
+          img.src = tmpUrl;
+        });
+      }
+
+      window.handleUserWallpaperUpload = async function (files) {
+        const file = files && files[0];
+        if (!file) return;
+        try {
+          const optimized = await compressWallpaperFile(file);
+          await idbSet('user_wallpaper_blob', optimized);
+          if (currentWallpaperUrl && currentWallpaperUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(currentWallpaperUrl);
+          }
+          currentWallpaperUrl = URL.createObjectURL(optimized);
+
+          const look = ensureCustomLookState();
+          look.usePhotoWallpaper = true;
+          look.hasSavedPhoto = true;
+          if (typeof saveState === 'function') saveState();
+          await applyCustomWallpaperVisual();
+          renderCustomWallpaperControlsInSettings();
+          if (typeof showToast === 'function') showToast('🖼️ 나만의 배경화면 사진이 적용되었습니다!');
+        } catch (e) {
+          if (typeof showToast === 'function') showToast('배경 이미지 저장 중 오류가 발생했습니다.');
+        }
+      };
+
+      window.setCustomWallpaperOption = function (key, val) {
+        const look = ensureCustomLookState();
+        look[key] = val;
+        if (typeof saveState === 'function') saveState();
+        applyCustomWallpaperVisual();
+        renderCustomWallpaperControlsInSettings();
+      };
+
+      window.removeUserWallpaperPhoto = async function () {
+        await idbDel('user_wallpaper_blob');
+        if (currentWallpaperUrl && currentWallpaperUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(currentWallpaperUrl);
+        }
+        currentWallpaperUrl = '';
+        const look = ensureCustomLookState();
+        look.usePhotoWallpaper = false;
+        look.hasSavedPhoto = false;
+        if (typeof saveState === 'function') saveState();
+        applyCustomWallpaperVisual();
+        renderCustomWallpaperControlsInSettings();
+        if (typeof showToast === 'function') showToast('배경 사진이 삭제되고 기본 패턴으로 돌아왔습니다.');
+      };
+
+      // ================= 2. 커스텀 폰트(.ttf / .otf / .woff2) 업로드 & 전환 =================
+      async function loadAndRegisterFontFromDB(fontMeta) {
+        if (!fontMeta || !fontMeta.id || loadedFontFaces.has(fontMeta.id)) return true;
+        try {
+          const buf = await idbGet('font_buf_' + fontMeta.id);
+          if (!buf) return false;
+          const face = new FontFace(fontMeta.family, buf);
+          const loaded = await face.load();
+          document.fonts.add(loaded);
+          loadedFontFaces.add(fontMeta.id);
+          return true;
+        } catch (e) {
+          return false;
+        }
+      }
+
+      async function applyActiveCustomFont() {
+        const look = ensureCustomLookState();
+        const activeMeta = look.uploadedFonts.find(f => f.id === look.activeCustomFontId);
+        if (!activeMeta) {
+          document.body.classList.remove('has-user-uploaded-font');
+          ensureCustomLookStyleTag();
+          return;
+        }
+        const ok = await loadAndRegisterFontFromDB(activeMeta);
+        if (ok) {
+          ensureCustomLookStyleTag();
+          document.body.classList.add('has-user-uploaded-font');
+        } else {
+          document.body.classList.remove('has-user-uploaded-font');
+        }
+      }
+
+      window.handleUserFontFileUpload = async function (files) {
+        const file = files && files[0];
+        if (!file) return;
+        if (!/\.(ttf|otf|woff2?|TTF|OTF|WOFF2?)$/.test(file.name)) {
+          return showToast('지원되는 폰트 파일(.ttf, .otf, .woff, .woff2)을 선택해 주세요!');
+        }
+        try {
+          const buffer = await file.arrayBuffer();
+          const fontId = 'ufont_' + Date.now();
+          const familyName = 'UserCustomFont_' + fontId;
+          const cleanLabel = file.name.replace(/\.(ttf|otf|woff2?)$/i, '').slice(0, 28);
+
+          // 유효한 폰트인지 즉시 로드 테스트
+          const face = new FontFace(familyName, buffer);
+          const loaded = await face.load();
+          document.fonts.add(loaded);
+          loadedFontFaces.add(fontId);
+
+          await idbSet('font_buf_' + fontId, buffer);
+
+          const look = ensureCustomLookState();
+          look.uploadedFonts.push({ id: fontId, name: cleanLabel, family: familyName });
+          look.activeCustomFontId = fontId;
+
+          if (typeof saveState === 'function') saveState();
+          await applyActiveCustomFont();
+          renderCustomFontControlsInSettings();
+          if (typeof showToast === 'function') showToast(`🔤 '${cleanLabel}' 폰트가 적용되었습니다!`);
+        } catch (e) {
+          if (typeof showToast === 'function') showToast('폰트 파일을 읽을 수 없습니다. 정상적인 TTF/OTF 파일인지 확인해 주세요.');
+        }
+      };
+
+      window.activateUploadedFont = async function (fontId) {
+        const look = ensureCustomLookState();
+        look.activeCustomFontId = fontId || '';
+        if (typeof saveState === 'function') saveState();
+        await applyActiveCustomFont();
+        renderCustomFontControlsInSettings();
+      };
+
+      window.deleteUploadedFont = async function (fontId) {
+        const look = ensureCustomLookState();
+        look.uploadedFonts = look.uploadedFonts.filter(f => f.id !== fontId);
+        if (look.activeCustomFontId === fontId) {
+          look.activeCustomFontId = '';
+        }
+        await idbDel('font_buf_' + fontId);
+        if (typeof saveState === 'function') saveState();
+        await applyActiveCustomFont();
+        renderCustomFontControlsInSettings();
+        if (typeof showToast === 'function') showToast('업로드한 폰트가 삭제되었습니다.');
+      };
+
+      // ================= 3. 설정 모달 UI 주입 =================
+      function renderCustomWallpaperControlsInSettings() {
+        const patternGrid = document.getElementById('wallpaper-pattern-grid');
+        if (!patternGrid) return;
+        const parentSec = patternGrid.parentElement;
+        if (!parentSec) return;
+
+        let box = document.getElementById('custom-wallpaper-upload-box');
+        if (!box) {
+          box = document.createElement('div');
+          box.id = 'custom-wallpaper-upload-box';
+          box.className = 'mt-3 p-3.5 rounded-xl cozy-sub-card space-y-2.5';
+          parentSec.appendChild(box);
+        }
+
+        const look = ensureCustomLookState();
+        box.innerHTML = `
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p class="text-xs font-bold">📸 내 사진 · 일러스트로 배경화면 설정</p>
+              <p class="text-[11px]" style="color: var(--ink-soft);">일반 이미지(JPG·PNG·WebP)와 움직이는 GIF 배경화면을 모두 지원해요.</p>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <label class="px-3 py-1.5 rounded-xl cozy-btn accent-btn text-xs font-bold cursor-pointer">
+                📂 사진 업로드
+                <input type="file" accept="image/*" onchange="handleUserWallpaperUpload(this.files)" class="hidden" />
+              </label>
+              ${look.hasSavedPhoto ? `
+                <button type="button" onclick="setCustomWallpaperOption('usePhotoWallpaper', ${!look.usePhotoWallpaper})"
+                        class="px-2.5 py-1.5 rounded-xl cozy-btn text-xs font-bold">
+                  ${look.usePhotoWallpaper ? '기본 패턴으로' : '내 사진 켜기'}
+                </button>
+                <button type="button" onclick="removeUserWallpaperPhoto()"
+                        class="px-2 py-1.5 rounded-xl cozy-btn text-xs font-bold text-rose-500" title="배경 삭제">🗑️</button>
+              ` : ''}
+            </div>
+          </div>
+
+          ${look.usePhotoWallpaper ? `
+            <div class="pt-2 grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs" style="border-top: 1px solid var(--line-subtle);">
+              <div>
+                <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">화면 맞춤 방식</label>
+                <select onchange="setCustomWallpaperOption('wallpaperFit', this.value)"
+                        class="w-full px-2.5 py-1.5 rounded-lg theme-input text-xs font-bold">
+                  <option value="cover" ${look.wallpaperFit === 'cover' ? 'selected' : ''}>꽉 채우기 (Cover)</option>
+                  <option value="contain" ${look.wallpaperFit === 'contain' ? 'selected' : ''}>원본 비율 (Contain)</option>
+                  <option value="repeat" ${look.wallpaperFit === 'repeat' ? 'selected' : ''}>타일 반복 (Repeat)</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">배경 톤 보정 (${look.wallpaperDim > 0 ? '+' : ''}${look.wallpaperDim}%)</label>
+                <input type="range" min="-45" max="45" step="5" value="${look.wallpaperDim || 0}"
+                       oninput="setCustomWallpaperOption('wallpaperDim', Number(this.value))"
+                       class="w-full cursor-pointer" style="accent-color: var(--accent);" />
+              </div>
+              <div>
+                <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">배경 블러 효과 (${look.wallpaperBlur || 0}px)</label>
+                <input type="range" min="0" max="8" step="1" value="${look.wallpaperBlur || 0}"
+                       oninput="setCustomWallpaperOption('wallpaperBlur', Number(this.value))"
+                       class="w-full cursor-pointer" style="accent-color: var(--accent);" />
+              </div>
+            </div>
+          ` : ''}
+        `;
+
+        // 기본 패턴 버튼 클릭 시 자동으로 사진 배경 일시 해제되도록 연결
+        Array.from(patternGrid.querySelectorAll('button')).forEach((btn) => {
+          if (btn.__photoWpHooked) return;
+          btn.addEventListener('click', () => {
+            const lk = ensureCustomLookState();
+            if (lk.usePhotoWallpaper) {
+              lk.usePhotoWallpaper = false;
+              if (typeof saveState === 'function') saveState();
+              applyCustomWallpaperVisual();
+              renderCustomWallpaperControlsInSettings();
+            }
+          });
+          btn.__photoWpHooked = true;
+        });
+      }
+
+      function renderCustomFontControlsInSettings() {
+        const pixelBtn = document.getElementById('font-btn-pixel');
+        if (!pixelBtn) return;
+        const fontSec = pixelBtn.parentElement?.parentElement;
+        if (!fontSec) return;
+
+        let box = document.getElementById('custom-font-upload-box');
+        if (!box) {
+          box = document.createElement('div');
+          box.id = 'custom-font-upload-box';
+          box.className = 'mt-2.5 p-3.5 rounded-xl cozy-sub-card space-y-2.5';
+          fontSec.appendChild(box);
+        }
+
+        const look = ensureCustomLookState();
+        const fontChips = look.uploadedFonts.map(f => {
+          const isAct = look.activeCustomFontId === f.id;
+          return `
+            <div class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold ${isAct ? 'accent-pill' : 'cozy-btn'}">
+              <button type="button" onclick="activateUploadedFont('${esc(f.id)}')" class="truncate max-w-[150px]">
+                ${isAct ? '✓ ' : ''}${esc(f.name)}
+              </button>
+              <button type="button" onclick="event.stopPropagation(); deleteUploadedFont('${esc(f.id)}')"
+                      class="opacity-65 hover:opacity-100 ml-1 text-[10px]" title="폰트 삭제">✕</button>
+            </div>
+          `;
+        }).join('');
+
+        box.innerHTML = `
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p class="text-xs font-bold">📁 내 폰트 파일 직접 업로드 (.ttf · .otf · .woff2)</p>
+              <p class="text-[11px]" style="color: var(--ink-soft);">원하는 다꾸·손글씨·픽셀 폰트 파일을 올리면 다이어리 전체에 바로 적용돼요.</p>
+            </div>
+            <label class="px-3 py-1.5 rounded-xl cozy-btn accent-btn text-xs font-bold cursor-pointer shrink-0">
+              + 폰트 파일 불러오기
+              <input type="file" accept=".ttf,.otf,.woff,.woff2" onchange="handleUserFontFileUpload(this.files)" class="hidden" />
+            </label>
+          </div>
+          ${look.uploadedFonts.length > 0 ? `
+            <div class="flex flex-wrap items-center gap-1.5 pt-1">
+              ${fontChips}
+            </div>
+          ` : ''}
+        `;
+      }
+
+      // 기본 갈무리체 / 프리텐다드 버튼 클릭 시 업로드 폰트 선택 해제
+      const origSetFont = window.setFont;
+      if (typeof origSetFont === 'function' && !origSetFont.__customFontHooked) {
+        window.setFont = function () {
+          const look = ensureCustomLookState();
+          look.activeCustomFontId = '';
+          document.body.classList.remove('has-user-uploaded-font');
+          const ret = origSetFont.apply(this, arguments);
+          renderCustomFontControlsInSettings();
+          return ret;
+        };
+        window.setFont.__customFontHooked = true;
+      }
+
+      const origOpenSettings = window.openSettingsModal;
+      if (typeof origOpenSettings === 'function' && !origOpenSettings.__customLookHooked) {
+        window.openSettingsModal = function () {
+          const ret = origOpenSettings.apply(this, arguments);
+          setTimeout(() => {
+            renderCustomWallpaperControlsInSettings();
+            renderCustomFontControlsInSettings();
+          }, 20);
+          return ret;
+        };
+        window.openSettingsModal.__customLookHooked = true;
+      }
+
+      async function bootCustomLook() {
+        await applyCustomWallpaperVisual();
+        await applyActiveCustomFont();
+      }
+
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootCustomLook);
+      else bootCustomLook();
+    })();
+
+    // ==================== [신기능 패치 C] 예약구매(프리오더) · 미발매 굿즈 & 잔금 관리 보드 ====================
+    (function applyPreorderTrackerBoardPatch() {
+      const PO_STATUSES = [
+        { id: 'waiting', label: '🗓️ 발매 대기', bg: '#FEF3C7' },
+        { id: 'paid_full', label: '💳 전액·잔금완료', bg: '#DBEAFE' },
+        { id: 'shipped', label: '✈️ 발송 시작', bg: '#E0E7FF' },
+        { id: 'arrived', label: '🎁 수령 완료', bg: '#DCFCE7' }
+      ];
+
+      let isPreorderTabOpen = false;
+      let hideArrivedPreorders = true;
+
+      const esc = (s) => (typeof escapeHtml === 'function'
+        ? escapeHtml(String(s ?? ''))
+        : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
+
+      function getTodayStr() {
+        return typeof formatDateKey === 'function' ? formatDateKey(new Date()) : new Date().toISOString().slice(0, 10);
+      }
+
+      function calcDdayBadge(targetDateStr) {
+        if (!targetDateStr) return '';
+        const today = new Date(getTodayStr() + 'T00:00:00');
+        const target = new Date(targetDateStr + 'T00:00:00');
+        const diff = Math.round((target - today) / 86400000);
+        if (diff === 0) return '🔥 오늘 마감 (D-Day)';
+        if (diff > 0) return `⏳ 잔금 마감 D-${diff}`;
+        return `⚠️ 마감일 ${Math.abs(diff)}일 지남`;
+      }
+
+      function ensurePreorderState() {
+        if (typeof state === 'undefined' || !state) return [];
+        if (!Array.isArray(state.preorderBoard)) {
+          state.preorderBoard = [];
+        }
+        return state.preorderBoard;
+      }
+
+      function injectPreorderTabBtn() {
+        const bar = document.getElementById('wish-tabs-bar');
+        if (!bar) return;
+
+        // 다른 탭(기본 탭 및 직구·양도 탭)을 누르면 프리오더 탭 활성 해제
+        Array.from(bar.querySelectorAll('button')).forEach((b) => {
+          if (b.dataset.preorderTab === '1' || b.__poTabHooked) return;
+          b.addEventListener('click', () => {
+            isPreorderTabOpen = false;
+            updatePreorderTabStyle();
+          });
+          b.__poTabHooked = true;
+        });
+
+        if (!bar.querySelector('[data-preorder-tab="1"]')) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.dataset.preorderTab = '1';
+          btn.className = 'px-2.5 sm:px-3.5 py-1 rounded-lg text-xs sm:text-sm font-bold transition-all';
+          btn.textContent = '🗓️ 예약·프리오더';
+          btn.onclick = () => {
+            isPreorderTabOpen = true;
+            // 다른 모든 탭 비활성 시각 처리
+            Array.from(bar.querySelectorAll('button')).forEach((other) => {
+              const active = other === btn;
+              other.style.backgroundColor = active ? 'var(--paper-card)' : 'transparent';
+              other.style.color = active ? 'var(--ink-dark)' : 'var(--ink-mid)';
+              other.style.boxShadow = active ? '0 1px 3px rgba(0,0,0,0.07)' : 'none';
+            });
+            renderPreorderBoardView();
+          };
+          bar.appendChild(btn);
+        }
+        updatePreorderTabStyle();
+      }
+
+      function updatePreorderTabStyle() {
+        const btn = document.querySelector('#wish-tabs-bar [data-preorder-tab="1"]');
+        if (!btn) return;
+        if (!isPreorderTabOpen) {
+          btn.style.backgroundColor = 'transparent';
+          btn.style.color = 'var(--ink-mid)';
+          btn.style.boxShadow = 'none';
+        }
+      }
+
+      window.onPoPayTypeChange = function (val) {
+        const depWrap = document.getElementById('po-deposit-fields');
+        if (depWrap) depWrap.classList.toggle('hidden', val !== 'deposit');
+      };
+
+      window.addPreorderItem = function () {
+        const list = ensurePreorderState();
+        const title = (document.getElementById('po-title')?.value || '').trim();
+        const shop = (document.getElementById('po-shop')?.value || '').trim() || '예약구매';
+        const releaseYm = document.getElementById('po-release-ym')?.value || getTodayStr().slice(0, 7);
+        const payType = document.getElementById('po-pay-type')?.value || 'full'; // 'full' | 'deposit'
+        const totalPrice = Math.round(Number(document.getElementById('po-total-price')?.value) || 0);
+        const depositPaid = payType === 'deposit'
+          ? Math.round(Number(document.getElementById('po-deposit-paid')?.value) || 0)
+          : totalPrice;
+        const balanceDue = Math.max(0, totalPrice - depositPaid);
+        const dueDate = payType === 'deposit' ? (document.getElementById('po-due-date')?.value || '') : '';
+        const memo = (document.getElementById('po-memo')?.value || '').trim();
+
+        if (!title) return showToast('예약한 굿즈·상품명을 입력해 주세요!');
+
+        list.push({
+          id: 'po_' + Date.now(),
+          createdAt: getTodayStr(),
+          title,
+          shop,
+          releaseYm,
+          payType,
+          totalPrice,
+          depositPaid,
+          balanceDue,
+          dueDate,
+          memo,
+          status: balanceDue > 0 ? 'waiting' : 'paid_full',
+          sentToDirectBuy: false,
+          sentToOwned: false
+        });
+
+        // 발매 예정월 빠른 순 정렬
+        list.sort((a, b) => String(a.releaseYm || '').localeCompare(String(b.releaseYm || '')));
+
+        if (typeof saveState === 'function') saveState();
+        renderPreorderBoardView();
+        if (typeof showToast === 'function') showToast('🗓️ 프리오더 보드에 등록되었습니다!');
+      };
+
+      window.markPreorderBalancePaid = function (id) {
+        const item = ensurePreorderState().find(x => x.id === id);
+        if (!item) return;
+        item.depositPaid = item.totalPrice;
+        item.balanceDue = 0;
+        item.status = 'paid_full';
+        if (typeof saveState === 'function') saveState();
+        renderPreorderBoardView();
+        if (typeof showToast === 'function') showToast('💳 잔금 결제 완료로 변경되었습니다!');
+      };
+
+      window.stepPreorderStatus = function (id, dir) {
+        const item = ensurePreorderState().find(x => x.id === id);
+        if (!item) return;
+        const idx = PO_STATUSES.findIndex(s => s.id === item.status);
+        const nextIdx = Math.max(0, Math.min(PO_STATUSES.length - 1, idx + dir));
+        item.status = PO_STATUSES[nextIdx].id;
+        if (typeof saveState === 'function') saveState();
+        renderPreorderBoardView();
+      };
+
+      window.sendPreorderToDirectBuy = function (id) {
+        const item = ensurePreorderState().find(x => x.id === id);
+        if (!item) return;
+        if (!state.hobbyTrade || typeof state.hobbyTrade !== 'object') {
+          state.hobbyTrade = { orders: [], resale: [], usdRates: { USD: 1, JPY: 1 / 150, CNY: 1 / 7.2, KRW: 1 / 1390, EUR: 1.08 } };
+        }
+        if (!Array.isArray(state.hobbyTrade.orders)) state.hobbyTrade.orders = [];
+
+        state.hobbyTrade.orders.unshift({
+          id: 'db_' + Date.now(),
+          date: getTodayStr(),
+          title: item.title,
+          shop: item.shop,
+          bundle: `${item.releaseYm} 프리오더`,
+          currency: 'KRW',
+          amount: item.totalPrice,
+          limitUsd: 150,
+          tracking: item.memo || '',
+          stage: 'warehouse',
+          movedToOwned: false
+        });
+
+        item.sentToDirectBuy = true;
+        item.status = 'shipped';
+        if (typeof saveState === 'function') saveState();
+        renderPreorderBoardView();
+        if (typeof showToast === 'function') showToast('✈️ 직구·배대지 트래커로 전달되었습니다!');
+      };
+
+      window.sendPreorderToOwned = function (id) {
+        const item = ensurePreorderState().find(x => x.id === id);
+        if (!item) return;
+        if (!state.wish || typeof state.wish !== 'object') state.wish = { items: [] };
+        if (!Array.isArray(state.wish.items)) state.wish.items = [];
+
+        state.wish.items.unshift({
+          id: 'wish_' + Date.now(),
+          status: 'owned',
+          name: item.title,
+          title: item.title,
+          category: '프리오더·굿즈',
+          price: item.totalPrice,
+          date: getTodayStr(),
+          brand: item.shop,
+          memo: `[프리오더 수령] ${item.releaseYm} 발매 · ${item.memo || item.shop}`,
+          rating: 5
+        });
+
+        item.sentToOwned = true;
+        item.status = 'arrived';
+        if (typeof saveState === 'function') saveState();
+        renderPreorderBoardView();
+        if (typeof showToast === 'function') showToast(`🎁 '${item.title}' 항목이 내 구매품에 등록되었습니다!`);
+      };
+
+      window.deletePreorderItem = function (id) {
+        state.preorderBoard = ensurePreorderState().filter(x => x.id !== id);
+        if (typeof saveState === 'function') saveState();
+        renderPreorderBoardView();
+      };
+
+      window.toggleHideArrivedPreorders = function () {
+        hideArrivedPreorders = !hideArrivedPreorders;
+        renderPreorderBoardView();
+      };
+
+      function renderPreorderBoardView() {
+        const container = document.getElementById('wish-content');
+        if (!container) return;
+        const list = ensurePreorderState();
+        const thisYm = getTodayStr().slice(0, 7);
+
+        const activeList = list.filter(x => x.status !== 'arrived');
+        const thisMonthCount = activeList.filter(x => x.releaseYm === thisYm).length;
+        const totalUnpaidBalance = activeList.reduce((sum, x) => sum + (Number(x.balanceDue) || 0), 0);
+
+        const visibleItems = hideArrivedPreorders ? activeList : list;
+
+        const cardsHTML = visibleItems.length > 0
+          ? `<div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              ${visibleItems.map(item => {
+                const stIdx = PO_STATUSES.findIndex(s => s.id === item.status);
+                const stMeta = PO_STATUSES[stIdx] || PO_STATUSES[0];
+                const hasUnpaid = (Number(item.balanceDue) || 0) > 0;
+                const ddayText = hasUnpaid && item.dueDate ? calcDdayBadge(item.dueDate) : '';
+
+                return `
+                  <div class="cozy-card rounded-2xl p-4 flex flex-col justify-between gap-3">
+                    <div class="space-y-1.5">
+                      <div class="flex flex-wrap items-center justify-between gap-1.5">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <span class="px-2 py-0.5 rounded-full text-[10.5px] font-bold text-[#2E231D]" style="background-color:${stMeta.bg};">
+                            ${stMeta.label}
+                          </span>
+                          <span class="px-2 py-0.5 rounded-lg accent-btn text-[10.5px] font-bold tabular-nums">
+                            📅 ${esc(item.releaseYm)} 발매예정
+                          </span>
+                        </div>
+                        <button type="button" onclick="deletePreorderItem('${item.id}')"
+                                class="text-xs opacity-50 hover:opacity-100 hover:text-rose-500 px-1 font-bold">✕</button>
+                      </div>
+
+                      <h4 class="text-sm font-bold pt-0.5">${esc(item.title)}</h4>
+                      <p class="text-[11px]" style="color: var(--ink-soft);">
+                        구매처: <b>${esc(item.shop)}</b> · 총액 <b class="tabular-nums">₩${Number(item.totalPrice).toLocaleString('ko-KR')}</b>
+                        ${item.memo ? ` · ${esc(item.memo)}` : ''}
+                      </p>
+
+                      ${hasUnpaid ? `
+                        <div class="p-2.5 rounded-xl bg-rose-50/80 border border-rose-200 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-800">
+                          <div>
+                            <span class="font-bold">💳 남은 잔금: ₩${Number(item.balanceDue).toLocaleString('ko-KR')}</span>
+                            ${ddayText ? `<span class="ml-1.5 text-[10.5px] font-bold">(${esc(ddayText)})</span>` : ''}
+                          </div>
+                          <button type="button" onclick="markPreorderBalancePaid('${item.id}')"
+                                  class="px-2.5 py-1 rounded-lg bg-rose-500 text-white text-[10.5px] font-bold">
+                            ✓ 잔금 결제완료
+                          </button>
+                        </div>
+                      ` : ''}
+                    </div>
+
+                    <div class="pt-2 flex flex-wrap items-center justify-between gap-1.5" style="border-top: 1px solid var(--line-subtle);">
+                      <div class="flex items-center gap-1">
+                        <button type="button" onclick="stepPreorderStatus('${item.id}', -1)" ${stIdx <= 0 ? 'disabled' : ''}
+                                class="px-2 py-1 rounded-lg cozy-btn text-[11px] font-bold disabled:opacity-35">◀</button>
+                        <button type="button" onclick="stepPreorderStatus('${item.id}', 1)" ${stIdx >= PO_STATUSES.length - 1 ? 'disabled' : ''}
+                                class="px-2.5 py-1 rounded-lg cozy-btn text-[11px] font-bold disabled:opacity-35">단계 이동 ▶</button>
+                      </div>
+                      <div class="flex items-center gap-1.5">
+                        ${!item.sentToDirectBuy && item.status !== 'arrived' ? `
+                          <button type="button" onclick="sendPreorderToDirectBuy('${item.id}')"
+                                  class="px-2.5 py-1 rounded-lg cozy-btn text-[11px] font-bold">
+                            ✈️ 배대지로 보내기
+                          </button>
+                        ` : ''}
+                        ${!item.sentToOwned ? `
+                          <button type="button" onclick="sendPreorderToOwned('${item.id}')"
+                                  class="px-2.5 py-1 rounded-lg cozy-btn accent-btn text-[11px] font-bold">
+                            🎁 수령·내구매품 등록
+                          </button>
+                        ` : `<span class="text-[11px] font-bold text-emerald-600">✓ 소장 완료</span>`}
+                      </div>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>`
+          : `<p class="text-xs py-8 text-center" style="color: var(--ink-soft);">기다리는 예약구매·미발매 굿즈가 없습니다. 위에서 발매 예정 아이템을 등록해 두세요!</p>`;
+
+        container.innerHTML = `
+          <div class="max-w-[1240px] mx-auto space-y-5">
+            <!-- 상단 요약 배너 -->
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div class="cozy-card rounded-2xl p-4">
+                <p class="text-xs font-bold" style="color: var(--ink-soft);">📦 기다리는 프리오더</p>
+                <p class="text-xl font-bold tabular-nums mt-0.5">${activeList.length}건</p>
+              </div>
+              <div class="cozy-card rounded-2xl p-4">
+                <p class="text-xs font-bold" style="color: var(--ink-soft);">🎉 이번 달(${thisYm}) 발매 예정</p>
+                <p class="text-xl font-bold tabular-nums mt-0.5" style="color: var(--accent);">${thisMonthCount}건</p>
+              </div>
+              <div class="cozy-card rounded-2xl p-4 flex items-center justify-between gap-2">
+                <div>
+                  <p class="text-xs font-bold" style="color: var(--ink-soft);">💳 미납 잔금 총액</p>
+                  <p class="text-xl font-bold tabular-nums mt-0.5 text-rose-600">₩${totalUnpaidBalance.toLocaleString('ko-KR')}</p>
+                </div>
+                <button type="button" onclick="toggleHideArrivedPreorders()" class="px-2.5 py-1.5 rounded-xl cozy-btn text-[11px] font-bold shrink-0">
+                  ${hideArrivedPreorders ? `수령완료 포함 (${list.length})` : '미수령만 보기'}
+                </button>
+              </div>
+            </div>
+
+            <!-- 새 예약구매 등록 폼 -->
+            <div class="cozy-card rounded-2xl p-4 sm:p-5 space-y-3">
+              <p class="text-xs sm:text-sm font-bold">➕ 새 예약구매(프리오더) · 펀딩 · 미발매 굿즈 등록</p>
+              <div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5 items-end">
+                <div class="col-span-2">
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">예약 상품명</label>
+                  <input id="po-title" type="text" placeholder="예: 넨도로이드 / LP / 공식 굿즈"
+                         class="w-full px-3 py-1.5 rounded-xl theme-input text-xs font-bold" />
+                </div>
+                <div>
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">구매처·플랫폼</label>
+                  <input id="po-shop" type="text" placeholder="아미아미·위버스·텀블벅"
+                         class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold" />
+                </div>
+                <div>
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">발매·발송 예정월</label>
+                  <input id="po-release-ym" type="month" value="${thisYm}"
+                         class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums" />
+                </div>
+                <div>
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">총 상품 금액(원)</label>
+                  <input id="po-total-price" type="number" min="0" step="1000" placeholder="65000"
+                         class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums" />
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-4 gap-2.5 items-end pt-1">
+                <div>
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">결제 상태</label>
+                  <select id="po-pay-type" onchange="onPoPayTypeChange(this.value)"
+                          class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold">
+                    <option value="full">💳 전액 결제 완료</option>
+                    <option value="deposit">⏳ 예약금만 결제 (잔금 있음)</option>
+                  </select>
+                </div>
+
+                <div id="po-deposit-fields" class="hidden sm:col-span-2 grid grid-cols-2 gap-2">
+                  <div>
+                    <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">먼저 낸 예약금(원)</label>
+                    <input id="po-deposit-paid" type="number" min="0" step="1000" placeholder="15000"
+                           class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums" />
+                  </div>
+                  <div>
+                    <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">잔금 결제 마감일</label>
+                    <input id="po-due-date" type="date"
+                           class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold" />
+                  </div>
+                </div>
+
+                <div class="sm:col-span-3 flex items-center gap-2" id="po-memo-submit-row">
+                  <input id="po-memo" type="text" placeholder="주문번호 · 특전 메모 (선택)"
+                         onkeydown="if(event.key==='Enter') addPreorderItem()"
+                         class="flex-1 min-w-[140px] px-3 py-1.5 rounded-xl theme-input text-xs" />
+                  <button type="button" onclick="addPreorderItem()"
+                          class="px-4 py-2 rounded-xl cozy-btn accent-btn text-xs font-bold shrink-0">
+                    + 프리오더 등록
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 프리오더 카드 그리드 -->
+            ${cardsHTML}
+          </div>
+        `;
+      }
+
+      const origRenderWish = window.renderWish;
+      if (typeof origRenderWish === 'function' && !origRenderWish.__preorderHooked) {
+        window.renderWish = function () {
+          const ret = origRenderWish.apply(this, arguments);
+          injectPreorderTabBtn();
+          if (isPreorderTabOpen) renderPreorderBoardView();
+          return ret;
+        };
+        window.renderWish.__preorderHooked = true;
+      }
+
+      function bootPreorderPatch() {
+        injectPreorderTabBtn();
+        const wishWin = document.getElementById('window-wish');
+        if (wishWin) {
+          new MutationObserver(() => injectPreorderTabBtn()).observe(wishWin, { childList: true, subtree: false });
+        }
+      }
+
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootPreorderPatch);
+      else bootPreorderPatch();
+    })();
+
+
   </script>
 </body>
 </html>
