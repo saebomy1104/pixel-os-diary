@@ -29809,6 +29809,413 @@
       }
     })();
 
+    // ==================== [가계부 패치] 상품권 → 선불카드 변경 & 자산 이동형 잔액 충전 ====================
+    (function applyPrepaidCardTopupPatch() {
+      let currentTopupPmId = '';
+      let pendingDeleteTopupId = '';
+
+      const esc = (str) => (typeof escapeHtml === 'function'
+        ? escapeHtml(String(str ?? ''))
+        : String(str ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
+
+      function getTodayKey() {
+        return typeof formatDateKey === 'function' ? formatDateKey(new Date()) : new Date().toISOString().slice(0, 10);
+      }
+
+      function ensurePrepaidTopupState() {
+        if (typeof state === 'undefined' || !state) return [];
+        if (!state.budget || typeof state.budget !== 'object') state.budget = {};
+        if (!Array.isArray(state.budget.prepaidTopups)) {
+          state.budget.prepaidTopups = [];
+        }
+        return state.budget.prepaidTopups;
+      }
+
+      function getPaymentMethods() {
+        return Array.isArray(state?.budget?.paymentMethods) ? state.budget.paymentMethods : [];
+      }
+
+      function getAssetAccounts() {
+        if (Array.isArray(state?.budget?.assets)) return state.budget.assets;
+        if (Array.isArray(state?.budget?.assetAccounts)) return state.budget.assetAccounts;
+        return [];
+      }
+
+      // 1) 화면 내 '상품권' / 'VOUCHER' 텍스트를 '선불카드' / 'PREPAID'로 자연스럽게 치환
+      function relabelVoucherToPrepaid(root = document.body) {
+        if (!root) return;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+        const textNodes = [];
+        while (walker.nextNode()) textNodes.push(walker.currentNode);
+
+        textNodes.forEach((node) => {
+          const parentTag = node.parentElement?.tagName;
+          if (parentTag === 'SCRIPT' || parentTag === 'STYLE' || parentTag === 'TEXTAREA') return;
+          let val = node.nodeValue;
+          if (!val) return;
+          if (val.includes('상품권') || val.includes('VOUCHER')) {
+            val = val.replace(/상품권/g, '선불카드').replace(/\bVOUCHER\b/g, 'PREPAID');
+            node.nodeValue = val;
+          }
+        });
+      }
+
+      // 2) 선불카드(voucher) 카드 하단에 [⚡ 잔액 충전] 버튼 주입
+      function injectPrepaidTopupButtons() {
+        const budgetContent = document.getElementById('budget-content');
+        if (!budgetContent) return;
+
+        relabelVoucherToPrepaid(budgetContent);
+
+        const pms = getPaymentMethods().filter(m => m && m.type === 'voucher');
+        if (pms.length === 0) return;
+
+        // 각 카드 컨테이너 탐색 ('+ 이 수단으로 기록' 버튼 기준)
+        const recordBtns = Array.from(budgetContent.querySelectorAll('button')).filter(b =>
+          (b.textContent || '').includes('이 수단으로 기록')
+        );
+
+        recordBtns.forEach((recBtn) => {
+          const actionRow = recBtn.parentElement;
+          const cardWrap = actionRow?.parentElement;
+          if (!actionRow || !cardWrap) return;
+          if (actionRow.querySelector('.prepaid-topup-trigger-btn')) return;
+
+          // 카드 내부 onclick 속성이나 카드 제목으로 어떤 선불카드인지 매칭
+          const htmlSnap = cardWrap.innerHTML || '';
+          let matchedPm = pms.find(pm => htmlSnap.includes(`'${pm.id}'`) || htmlSnap.includes(`"${pm.id}"`));
+          if (!matchedPm) {
+            const cardText = cardWrap.textContent || '';
+            matchedPm = pms.find(pm => pm.name && cardText.includes(pm.name));
+          }
+          if (!matchedPm) return;
+
+          const topupBtn = document.createElement('button');
+          topupBtn.type = 'button';
+          topupBtn.className = 'prepaid-topup-trigger-btn px-2 py-0.5 rounded-lg text-[11px] sm:text-xs font-bold transition-all hover:opacity-80';
+          topupBtn.style.backgroundColor = 'var(--accent-soft)';
+          topupBtn.style.color = 'var(--accent)';
+          topupBtn.style.border = '1px solid color-mix(in srgb, var(--accent) 30%, transparent)';
+          topupBtn.textContent = '⚡ 잔액 충전';
+          topupBtn.onclick = function (e) {
+            e.stopPropagation();
+            openPrepaidTopupModal(matchedPm.id);
+          };
+
+          // '+ 이 수단으로 기록' 바로 오른쪽에 배치
+          recBtn.insertAdjacentElement('afterend', topupBtn);
+        });
+      }
+
+      // 3) 전용 잔액 충전 모달 생성
+      function ensurePrepaidTopupModalDOM() {
+        if (document.getElementById('prepaid-topup-modal')) return;
+        const modal = document.createElement('div');
+        modal.id = 'prepaid-topup-modal';
+        modal.className = 'hidden fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-4 select-text';
+        modal.onclick = function (e) {
+          if (e.target === modal && typeof closeModal === 'function') closeModal('prepaid-topup-modal');
+        };
+        modal.innerHTML = `
+          <div class="os-window w-full max-w-md rounded-2xl p-5 sm:p-6 max-h-[92vh] overflow-y-auto space-y-4" onclick="event.stopPropagation()">
+            <div class="flex items-center justify-between pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
+              <div>
+                <h3 id="ptopup-modal-title" class="text-base sm:text-lg font-bold">⚡ 선불카드 잔액 충전</h3>
+                <p class="text-[11px] mt-0.5" style="color: var(--ink-soft);">이번 달 수입·지출 합계에는 영향 없이 선불카드 잔액만 충전됩니다.</p>
+              </div>
+              <button type="button" onclick="closeModal('prepaid-topup-modal')" class="text-sm font-bold px-2 py-1 rounded-lg hover:opacity-70">✕</button>
+            </div>
+
+            <div class="space-y-3 text-xs sm:text-sm">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">충전할 선불카드</label>
+                  <select id="ptopup-pm-select" onchange="onPrepaidTopupTargetChange(this.value)"
+                          class="w-full px-2.5 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold"></select>
+                </div>
+                <div>
+                  <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">충전 날짜</label>
+                  <input id="ptopup-date-input" type="date"
+                         class="w-full px-3 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold" />
+                </div>
+              </div>
+
+              <div>
+                <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">충전 금액 (원)</label>
+                <input id="ptopup-amount-input" type="number" min="0" step="1000" placeholder="예: 50000"
+                       onkeydown="if(event.key==='Enter') submitPrepaidTopup()"
+                       class="w-full px-3 py-2 rounded-xl theme-input text-sm font-bold tabular-nums" />
+                <div class="flex flex-wrap gap-1.5 mt-1.5">
+                  <button type="button" onclick="addQuickPrepaidAmount(10000)" class="px-2 py-1 rounded-lg cozy-btn text-[11px] font-bold">+1만</button>
+                  <button type="button" onclick="addQuickPrepaidAmount(30000)" class="px-2 py-1 rounded-lg cozy-btn text-[11px] font-bold">+3만</button>
+                  <button type="button" onclick="addQuickPrepaidAmount(50000)" class="px-2 py-1 rounded-lg cozy-btn text-[11px] font-bold">+5만</button>
+                  <button type="button" onclick="addQuickPrepaidAmount(100000)" class="px-2 py-1 rounded-lg cozy-btn text-[11px] font-bold">+10만</button>
+                </div>
+              </div>
+
+              <div class="cozy-sub-card p-3 rounded-xl space-y-1.5">
+                <label class="block text-xs font-bold" style="color: var(--ink-mid);">출금 자산 연결 (선택 · 자산 이동)</label>
+                <select id="ptopup-source-select" class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold"></select>
+                <p class="text-[10.5px]" style="color: var(--ink-soft);">계좌·현금을 선택하면 지출로 잡히지 않고 해당 자산 잔액에서만 차감되어 옮겨집니다.</p>
+              </div>
+
+              <div>
+                <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">메모 (선택)</label>
+                <input id="ptopup-memo-input" type="text" placeholder="예: 메루카링 예치금 충전, 배송비 대비 충전"
+                       onkeydown="if(event.key==='Enter') submitPrepaidTopup()"
+                       class="w-full px-3 py-1.5 rounded-xl theme-input text-xs sm:text-sm" />
+              </div>
+
+              <div class="pt-1 flex justify-end gap-2">
+                <button type="button" onclick="closeModal('prepaid-topup-modal')" class="px-4 py-2 rounded-xl cozy-btn text-xs font-bold">닫기</button>
+                <button type="button" onclick="submitPrepaidTopup()" class="px-5 py-2 rounded-xl cozy-btn accent-btn text-xs sm:text-sm font-bold">⚡ 충전 반영하기</button>
+              </div>
+            </div>
+
+            <div class="pt-3 space-y-2" style="border-top: 1px solid var(--line-subtle);">
+              <p class="text-xs font-bold" style="color: var(--ink-mid);">🕒 최근 충전 내역 (취소 시 잔액 자동 복구)</p>
+              <div id="ptopup-history-list" class="space-y-1.5 max-h-40 overflow-y-auto pr-0.5"></div>
+            </div>
+          </div>
+        `;
+        document.body.appendChild(modal);
+      }
+
+      window.addQuickPrepaidAmount = function (delta) {
+        const inp = document.getElementById('ptopup-amount-input');
+        if (!inp) return;
+        inp.value = (Number(inp.value) || 0) + Number(delta);
+        inp.focus();
+      };
+
+      window.onPrepaidTopupTargetChange = function (pmId) {
+        currentTopupPmId = pmId;
+        pendingDeleteTopupId = '';
+        refreshPrepaidTopupModalFields();
+      };
+
+      function refreshPrepaidTopupModalFields() {
+        const pms = getPaymentMethods();
+        const vouchers = pms.filter(m => m && (m.type === 'voucher' || m.type === 'cash'));
+        if (!vouchers.find(v => v.id === currentTopupPmId) && vouchers[0]) {
+          currentTopupPmId = vouchers[0].id;
+        }
+
+        const pmSel = document.getElementById('ptopup-pm-select');
+        if (pmSel) {
+          pmSel.innerHTML = vouchers.map(v =>
+            `<option value="${esc(v.id)}" ${v.id === currentTopupPmId ? 'selected' : ''}>${esc(v.name)} (${v.type === 'voucher' ? '선불카드' : '현금'})</option>`
+          ).join('');
+        }
+
+        // 출금 자산 옵션 구성 (연결 안 함 + 현금/타 선불카드 + 비상금/예적금 자산 계좌)
+        const srcSel = document.getElementById('ptopup-source-select');
+        if (srcSel) {
+          const prevVal = srcSel.value;
+          const opts = [`<option value="">연결 안 함 (선불카드 잔액만 바로 충전)</option>`];
+
+          pms.filter(m => m && (m.type === 'cash' || m.type === 'voucher') && m.id !== currentTopupPmId).forEach(m => {
+            opts.push(`<option value="pm:${esc(m.id)}">[결제수단] ${esc(m.name)} 잔액에서 차감</option>`);
+          });
+
+          getAssetAccounts().filter(a => a && a.type !== 'loan' && a.type !== 'minus').forEach(a => {
+            const balTxt = (Number(a.balance) || 0).toLocaleString('ko-KR');
+            opts.push(`<option value="asset:${esc(a.id)}">[자산계좌] ${esc(a.name)} (잔액 ₩${balTxt})에서 이체</option>`);
+          });
+
+          srcSel.innerHTML = opts.join('');
+          if (prevVal && Array.from(srcSel.options).some(o => o.value === prevVal)) {
+            srcSel.value = prevVal;
+          }
+        }
+
+        // 해당 선불카드 최근 충전 기록 표시
+        const listEl = document.getElementById('ptopup-history-list');
+        if (listEl) {
+          const logs = ensurePrepaidTopupState().filter(l => l.pmId === currentTopupPmId);
+          if (logs.length === 0) {
+            listEl.innerHTML = `<p class="text-[11px] py-3 text-center" style="color: var(--ink-soft);">아직 기록된 잔액 충전 내역이 없습니다.</p>`;
+          } else {
+            listEl.innerHTML = logs.slice(0, 30).map(item => {
+              const isConfirming = pendingDeleteTopupId === item.id;
+              return `
+                <div class="p-2.5 rounded-xl cozy-sub-card flex items-center justify-between gap-2 text-xs">
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-1.5">
+                      <span class="text-[10.5px] font-bold tabular-nums" style="color: var(--ink-soft);">${esc(item.date)}</span>
+                      ${item.sourceLabel ? `<span class="text-[10px] px-1.5 py-0.5 rounded cozy-card font-bold truncate">${esc(item.sourceLabel)} →</span>` : ''}
+                    </div>
+                    <p class="font-bold truncate mt-0.5">${esc(item.memo || '선불카드 잔액 충전')}</p>
+                  </div>
+                  <span class="font-bold tabular-nums text-emerald-600 shrink-0">+₩${(Number(item.amount) || 0).toLocaleString('ko-KR')}</span>
+                  <button type="button" onclick="cancelPrepaidTopupLog('${esc(item.id)}')"
+                          class="px-2 py-1 rounded-lg text-[10.5px] font-bold shrink-0 ${isConfirming ? 'bg-rose-500 text-white' : 'cozy-btn text-rose-500'}">
+                    ${isConfirming ? '취소 확정' : '취소'}
+                  </button>
+                </div>
+              `;
+            }).join('');
+          }
+        }
+      }
+
+      window.openPrepaidTopupModal = function (pmId) {
+        ensurePrepaidTopupModalDOM();
+        currentTopupPmId = pmId || '';
+        pendingDeleteTopupId = '';
+
+        const dateInp = document.getElementById('ptopup-date-input');
+        const amtInp = document.getElementById('ptopup-amount-input');
+        const memoInp = document.getElementById('ptopup-memo-input');
+        if (dateInp) dateInp.value = getTodayKey();
+        if (amtInp) amtInp.value = '';
+        if (memoInp) memoInp.value = '';
+
+        refreshPrepaidTopupModalFields();
+        const modal = document.getElementById('prepaid-topup-modal');
+        if (modal) modal.classList.remove('hidden');
+        setTimeout(() => amtInp?.focus(), 60);
+      };
+
+      // 충전 실행 (월 수입·지출에 잡히지 않고 initialBalance 및 선택 출금계좌만 조정)
+      window.submitPrepaidTopup = function () {
+        const pms = getPaymentMethods();
+        const targetPm = pms.find(m => m.id === currentTopupPmId);
+        if (!targetPm) return;
+
+        const amount = Math.round(Number(document.getElementById('ptopup-amount-input')?.value) || 0);
+        if (amount <= 0) {
+          if (typeof showToast === 'function') showToast('충전할 금액을 입력해 주세요.');
+          return;
+        }
+
+        const dateVal = document.getElementById('ptopup-date-input')?.value || getTodayKey();
+        const sourceKey = document.getElementById('ptopup-source-select')?.value || '';
+        const memoVal = (document.getElementById('ptopup-memo-input')?.value || '').trim();
+
+        // 1) 선불카드 기초·충전 잔액 증가
+        targetPm.initialBalance = (Number(targetPm.initialBalance) || 0) + amount;
+
+        // 2) 출금 자산 선택 시 해당 계좌/수단에서 차감 (자산 이동)
+        let sourceLabel = '';
+        if (sourceKey.startsWith('pm:')) {
+          const srcPmId = sourceKey.slice(3);
+          const srcPm = pms.find(m => m.id === srcPmId);
+          if (srcPm) {
+            srcPm.initialBalance = (Number(srcPm.initialBalance) || 0) - amount;
+            sourceLabel = srcPm.name;
+          }
+        } else if (sourceKey.startsWith('asset:')) {
+          const srcAssetId = sourceKey.slice(6);
+          const srcAsset = getAssetAccounts().find(a => a.id === srcAssetId);
+          if (srcAsset) {
+            srcAsset.balance = Math.max(0, (Number(srcAsset.balance) || 0) - amount);
+            sourceLabel = srcAsset.name;
+          }
+        }
+
+        // 3) 충전 로그 저장
+        const logs = ensurePrepaidTopupState();
+        logs.unshift({
+          id: 'ptop_' + Date.now(),
+          pmId: targetPm.id,
+          date: dateVal,
+          amount,
+          sourceKey,
+          sourceLabel,
+          memo: memoVal || `${targetPm.name} 잔액 충전`
+        });
+
+        if (typeof saveState === 'function') saveState();
+        if (typeof renderBudget === 'function') renderBudget();
+
+        document.getElementById('ptopup-amount-input').value = '';
+        document.getElementById('ptopup-memo-input').value = '';
+        refreshPrepaidTopupModalFields();
+
+        if (typeof showToast === 'function') {
+          showToast(`⚡ ${targetPm.name}에 ₩${amount.toLocaleString('ko-KR')} 충전 완료!`);
+        }
+      };
+
+      // 충전 취소 (2단계 클릭 확인 후 잔액 원복)
+      window.cancelPrepaidTopupLog = function (logId) {
+        if (pendingDeleteTopupId !== logId) {
+          pendingDeleteTopupId = logId;
+          refreshPrepaidTopupModalFields();
+          return;
+        }
+        pendingDeleteTopupId = '';
+
+        const logs = ensurePrepaidTopupState();
+        const idx = logs.findIndex(l => l.id === logId);
+        if (idx === -1) return;
+        const item = logs[idx];
+
+        const pms = getPaymentMethods();
+        const targetPm = pms.find(m => m.id === item.pmId);
+        if (targetPm) {
+          targetPm.initialBalance = (Number(targetPm.initialBalance) || 0) - (Number(item.amount) || 0);
+        }
+
+        if (item.sourceKey?.startsWith('pm:')) {
+          const srcPm = pms.find(m => m.id === item.sourceKey.slice(3));
+          if (srcPm) srcPm.initialBalance = (Number(srcPm.initialBalance) || 0) + (Number(item.amount) || 0);
+        } else if (item.sourceKey?.startsWith('asset:')) {
+          const srcAsset = getAssetAccounts().find(a => a.id === item.sourceKey.slice(6));
+          if (srcAsset) srcAsset.balance = (Number(srcAsset.balance) || 0) + (Number(item.amount) || 0);
+        }
+
+        logs.splice(idx, 1);
+        if (typeof saveState === 'function') saveState();
+        if (typeof renderBudget === 'function') renderBudget();
+        refreshPrepaidTopupModalFields();
+
+        if (typeof showToast === 'function') showToast('충전 내역이 취소되고 잔액이 복구되었습니다.');
+      };
+
+      // 가계부 렌더링 및 결제수단 관련 모달 오픈 시 자동 적용
+      const origRenderBudget = window.renderBudget;
+      if (typeof origRenderBudget === 'function' && !origRenderBudget.__prepaidHooked) {
+        window.renderBudget = function () {
+          const ret = origRenderBudget.apply(this, arguments);
+          injectPrepaidTopupButtons();
+          return ret;
+        };
+        window.renderBudget.__prepaidHooked = true;
+      }
+
+      ['openPaymentMethodModal', 'openQuickTxModal', 'openEditTxModal', 'openFixedExpenseModal'].forEach((fnName) => {
+        const orig = window[fnName];
+        if (typeof orig === 'function' && !orig.__prepaidHooked) {
+          window[fnName] = function () {
+            const ret = orig.apply(this, arguments);
+            relabelVoucherToPrepaid(document.body);
+            return ret;
+          };
+          window[fnName].__prepaidHooked = true;
+        }
+      });
+
+      function bootPrepaidPatch() {
+        relabelVoucherToPrepaid(document.body);
+        injectPrepaidTopupButtons();
+        const budgetEl = document.getElementById('budget-content');
+        if (budgetEl) {
+          new MutationObserver(() => {
+            injectPrepaidTopupButtons();
+          }).observe(budgetEl, { childList: true });
+        }
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bootPrepaidPatch);
+      } else {
+        bootPrepaidPatch();
+      }
+    })();
+
+
   </script>
 </body>
 </html>
