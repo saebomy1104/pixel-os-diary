@@ -30219,6 +30219,748 @@
       }
     })();
 
+    // ==================== [신기능 1단계] 직구·배대지 트래커 & 관세 안전선 + 중고·양도 정산장 ====================
+    (function applyStep1DirectBuyAndResalePatch() {
+      const STAGES = [
+        { id: 'ordered', label: '🛒 현지주문', badge: '#FEF3C7' },
+        { id: 'warehouse', label: '🏢 배대지도착', badge: '#DBEAFE' },
+        { id: 'shipping', label: '✈️ 국제배송', badge: '#E0E7FF' },
+        { id: 'customs', label: '🛃 통관·국내', badge: '#FCE7F3' },
+        { id: 'done', label: '🎁 수령완료', badge: '#DCFCE7' }
+      ];
+
+      // 통화별 1 USD 환산 기준치 (관세청 고시환율 근사치, 화면에서 수정 가능)
+      const DEFAULT_USD_PER_UNIT = { USD: 1, JPY: 1 / 150, CNY: 1 / 7.2, KRW: 1 / 1390, EUR: 1.08 };
+
+      let activeCustomWishTab = ''; // '' | 'directbuy' | 'resale'
+      let showDoneDirectBuy = false;
+
+      const esc = (s) => (typeof escapeHtml === 'function'
+        ? escapeHtml(String(s ?? ''))
+        : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
+
+      function todayStr() {
+        return typeof formatDateKey === 'function' ? formatDateKey(new Date()) : new Date().toISOString().slice(0, 10);
+      }
+
+      function ensureDirectBuyState() {
+        if (typeof state === 'undefined' || !state) return { orders: [], resale: [], usdRates: { ...DEFAULT_USD_PER_UNIT } };
+        if (!state.hobbyTrade || typeof state.hobbyTrade !== 'object') {
+          state.hobbyTrade = {
+            orders: [],
+            resale: [],
+            usdRates: { ...DEFAULT_USD_PER_UNIT }
+          };
+        }
+        if (!Array.isArray(state.hobbyTrade.orders)) state.hobbyTrade.orders = [];
+        if (!Array.isArray(state.hobbyTrade.resale)) state.hobbyTrade.resale = [];
+        if (!state.hobbyTrade.usdRates) state.hobbyTrade.usdRates = { ...DEFAULT_USD_PER_UNIT };
+        return state.hobbyTrade;
+      }
+
+      function toUsdEstimate(amount, currency) {
+        const st = ensureDirectBuyState();
+        const factor = st.usdRates[currency] || DEFAULT_USD_PER_UNIT[currency] || 1;
+        return Number(((Number(amount) || 0) * factor).toFixed(2));
+      }
+
+      function toKrwEstimate(amount, currency) {
+        if (currency === 'KRW') return Math.round(Number(amount) || 0);
+        // 외화통장 평균환율이 있으면 우선 활용
+        const fxAcc = Array.isArray(state?.fxWallet?.accounts)
+          ? state.fxWallet.accounts.find(a => a.currency === currency && a.avgRate > 0)
+          : null;
+        if (fxAcc) {
+          const unit = currency === 'JPY' ? 100 : 1;
+          return Math.round(((Number(amount) || 0) * Number(fxAcc.avgRate)) / unit);
+        }
+        const usd = toUsdEstimate(amount, currency);
+        return Math.round(usd * 1390);
+      }
+
+      function injectWishExtraTabs() {
+        const bar = document.getElementById('wish-tabs-bar');
+        if (!bar) return;
+
+        // 기존 탭 클릭 시 커스텀 탭 해제
+        Array.from(bar.querySelectorAll('button')).forEach((btn) => {
+          if (btn.dataset.customWtab || btn.__wtabHooked) return;
+          btn.addEventListener('click', () => {
+            activeCustomWishTab = '';
+            syncWishExtraTabStyles();
+          });
+          btn.__wtabHooked = true;
+        });
+
+        if (!bar.querySelector('[data-custom-wtab="directbuy"]')) {
+          const b1 = document.createElement('button');
+          b1.type = 'button';
+          b1.dataset.customWtab = 'directbuy';
+          b1.className = 'px-2.5 sm:px-3.5 py-1 rounded-lg text-xs sm:text-sm font-bold transition-all';
+          b1.textContent = '✈️ 직구·배대지';
+          b1.onclick = () => openCustomWishTab('directbuy');
+          bar.appendChild(b1);
+        }
+
+        if (!bar.querySelector('[data-custom-wtab="resale"]')) {
+          const b2 = document.createElement('button');
+          b2.type = 'button';
+          b2.dataset.customWtab = 'resale';
+          b2.className = 'px-2.5 sm:px-3.5 py-1 rounded-lg text-xs sm:text-sm font-bold transition-all';
+          b2.textContent = '📦 양도·정산';
+          b2.onclick = () => openCustomWishTab('resale');
+          bar.appendChild(b2);
+        }
+        syncWishExtraTabStyles();
+      }
+
+      function syncWishExtraTabStyles() {
+        const bar = document.getElementById('wish-tabs-bar');
+        if (!bar) return;
+        Array.from(bar.querySelectorAll('button')).forEach((btn) => {
+          const cTab = btn.dataset.customWtab || '';
+          if (activeCustomWishTab) {
+            const isAct = cTab === activeCustomWishTab;
+            btn.style.backgroundColor = isAct ? 'var(--paper-card)' : 'transparent';
+            btn.style.color = isAct ? 'var(--ink-dark)' : 'var(--ink-mid)';
+            btn.style.boxShadow = isAct ? '0 1px 3px rgba(0,0,0,0.07)' : 'none';
+          } else if (cTab) {
+            btn.style.backgroundColor = 'transparent';
+            btn.style.color = 'var(--ink-mid)';
+            btn.style.boxShadow = 'none';
+          }
+        });
+      }
+
+      window.openCustomWishTab = function (tabName) {
+        activeCustomWishTab = tabName;
+        injectWishExtraTabs();
+        if (tabName === 'directbuy') renderDirectBuyView();
+        else if (tabName === 'resale') renderResaleView();
+      };
+
+      // ---------- 1. 직구·배대지 트래커 액션 ----------
+      window.addDirectBuyOrder = function () {
+        const st = ensureDirectBuyState();
+        const title = (document.getElementById('dbuy-title')?.value || '').trim();
+        const shop = (document.getElementById('dbuy-shop')?.value || '').trim() || '해외직구';
+        const bundle = (document.getElementById('dbuy-bundle')?.value || '').trim() || '기본 배대지 묶음';
+        const currency = document.getElementById('dbuy-cur')?.value || 'JPY';
+        const amount = Number(document.getElementById('dbuy-amt')?.value) || 0;
+        const limitUsd = Number(document.getElementById('dbuy-limit')?.value) || 150;
+        const tracking = (document.getElementById('dbuy-track')?.value || '').trim();
+
+        if (!title) return showToast('주문한 상품명을 입력해 주세요.');
+
+        st.orders.unshift({
+          id: 'db_' + Date.now(),
+          date: todayStr(),
+          title,
+          shop,
+          bundle,
+          currency,
+          amount,
+          limitUsd,
+          tracking,
+          stage: 'ordered',
+          movedToOwned: false
+        });
+
+        if (typeof saveState === 'function') saveState();
+        renderDirectBuyView();
+        if (typeof showToast === 'function') showToast('✈️ 직구 주문이 트래커에 등록되었습니다!');
+      };
+
+      window.moveDirectBuyStage = function (id, dir) {
+        const st = ensureDirectBuyState();
+        const item = st.orders.find(o => o.id === id);
+        if (!item) return;
+        const idx = STAGES.findIndex(s => s.id === item.stage);
+        const nextIdx = Math.max(0, Math.min(STAGES.length - 1, idx + dir));
+        item.stage = STAGES[nextIdx].id;
+        if (typeof saveState === 'function') saveState();
+        renderDirectBuyView();
+      };
+
+      window.sendDirectBuyToOwned = function (id) {
+        const st = ensureDirectBuyState();
+        const item = st.orders.find(o => o.id === id);
+        if (!item) return;
+
+        const krwPrice = toKrwEstimate(item.amount, item.currency);
+        if (!state.wish || typeof state.wish !== 'object') state.wish = { items: [] };
+        if (!Array.isArray(state.wish.items)) state.wish.items = [];
+
+        state.wish.items.unshift({
+          id: 'wish_' + Date.now(),
+          status: 'owned',
+          name: item.title,
+          title: item.title,
+          category: '직구·굿즈',
+          price: krwPrice,
+          date: todayStr(),
+          brand: item.shop,
+          memo: `[${item.shop}] ${item.currency} ${item.amount.toLocaleString()} 직구 수령 완료`,
+          rating: 5
+        });
+
+        item.movedToOwned = true;
+        if (typeof saveState === 'function') saveState();
+        renderDirectBuyView();
+        if (typeof showToast === 'function') showToast(`🎁 '${item.title}' 항목이 내 구매품에 자동 등록되었습니다!`);
+      };
+
+      window.deleteDirectBuyOrder = function (id) {
+        const st = ensureDirectBuyState();
+        st.orders = st.orders.filter(o => o.id !== id);
+        if (typeof saveState === 'function') saveState();
+        renderDirectBuyView();
+      };
+
+      window.toggleShowDoneDirectBuy = function () {
+        showDoneDirectBuy = !showDoneDirectBuy;
+        renderDirectBuyView();
+      };
+
+      function renderDirectBuyView() {
+        const container = document.getElementById('wish-content');
+        if (!container) return;
+        const st = ensureDirectBuyState();
+
+        // 진행 중인 배대지 묶음별 관세 안전선 계산
+        const activeOrders = st.orders.filter(o => o.stage !== 'done');
+        const bundleMap = {};
+        activeOrders.forEach(o => {
+          const key = o.bundle || '기본 묶음';
+          if (!bundleMap[key]) bundleMap[key] = { name: key, usdTotal: 0, limit: o.limitUsd || 150, count: 0 };
+          bundleMap[key].usdTotal += toUsdEstimate(o.amount, o.currency);
+          bundleMap[key].limit = o.limitUsd || bundleMap[key].limit;
+          bundleMap[key].count += 1;
+        });
+
+        const bundleGaugesHTML = Object.values(bundleMap).map(b => {
+          const pct = Math.min(100, Math.round((b.usdTotal / b.limit) * 100));
+          const remain = Number((b.limit - b.usdTotal).toFixed(1));
+          const barColor = b.usdTotal >= b.limit ? '#EF4444' : (pct >= 80 ? '#F59E0B' : '#10B981');
+          return `
+            <div class="p-3.5 rounded-xl cozy-sub-card space-y-1.5">
+              <div class="flex items-center justify-between gap-2 text-xs">
+                <span class="font-bold truncate">📦 ${esc(b.name)} (${b.count}건 합산)</span>
+                <span class="font-bold tabular-nums" style="color:${barColor};">
+                  USD ${b.usdTotal.toFixed(1)} / ${b.limit} (${pct}%)
+                </span>
+              </div>
+              <div class="w-full h-2.5 rounded-full overflow-hidden bg-black/10">
+                <div class="h-full transition-all" style="width:${pct}%; background-color:${barColor};"></div>
+              </div>
+              <p class="text-[11px]" style="color: var(--ink-soft);">
+                ${remain >= 0
+                  ? `✅ 면세 안전선까지 약 USD ${remain} 여유 있어요.`
+                  : `⚠️ 면세 한도를 약 USD ${Math.abs(remain)} 초과했어요! 합배송 분리나 입항일 조정을 확인하세요.`}
+              </p>
+            </div>
+          `;
+        }).join('');
+
+        const visibleOrders = showDoneDirectBuy ? st.orders : activeOrders;
+
+        const listHTML = visibleOrders.length > 0
+          ? `<div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              ${visibleOrders.map(o => {
+                const stIdx = STAGES.findIndex(s => s.id === o.stage);
+                const stObj = STAGES[stIdx] || STAGES[0];
+                const usd = toUsdEstimate(o.amount, o.currency);
+                const krw = toKrwEstimate(o.amount, o.currency);
+                return `
+                  <div class="cozy-card rounded-2xl p-4 flex flex-col justify-between gap-3">
+                    <div class="space-y-1.5">
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="px-2 py-0.5 rounded-full text-[10.5px] font-bold text-[#2E231D]" style="background-color:${stObj.badge};">
+                          ${stObj.label}
+                        </span>
+                        <div class="flex items-center gap-1">
+                          <span class="text-[10.5px] px-2 py-0.5 rounded cozy-sub-card font-bold">${esc(o.bundle)}</span>
+                          <button type="button" onclick="deleteDirectBuyOrder('${o.id}')" class="text-xs opacity-50 hover:opacity-100 hover:text-rose-500 px-1 font-bold">✕</button>
+                        </div>
+                      </div>
+                      <h4 class="text-sm font-bold">${esc(o.title)}</h4>
+                      <p class="text-[11px]" style="color: var(--ink-soft);">
+                        ${esc(o.shop)} · <b class="tabular-nums">${o.currency} ${Number(o.amount).toLocaleString()}</b> (≈ ${krw.toLocaleString()}원 / USD ${usd})
+                        ${o.tracking ? ` · 송장: ${esc(o.tracking)}` : ''}
+                      </p>
+                    </div>
+
+                    <div class="pt-2 flex flex-wrap items-center justify-between gap-1.5" style="border-top: 1px solid var(--line-subtle);">
+                      <div class="flex items-center gap-1">
+                        <button type="button" onclick="moveDirectBuyStage('${o.id}', -1)" ${stIdx <= 0 ? 'disabled' : ''}
+                                class="px-2.5 py-1 rounded-lg cozy-btn text-[11px] font-bold disabled:opacity-35">◀ 이전 단계</button>
+                        <button type="button" onclick="moveDirectBuyStage('${o.id}', 1)" ${stIdx >= STAGES.length - 1 ? 'disabled' : ''}
+                                class="px-2.5 py-1 rounded-lg cozy-btn accent-btn text-[11px] font-bold disabled:opacity-35">다음 단계 ▶</button>
+                      </div>
+                      ${o.stage === 'done' ? (
+                        o.movedToOwned
+                          ? `<span class="text-[11px] font-bold text-emerald-600">✓ 내 구매품 등록됨</span>`
+                          : `<button type="button" onclick="sendDirectBuyToOwned('${o.id}')" class="px-2.5 py-1 rounded-lg cozy-btn text-[11px] font-bold text-emerald-700">🎁 내 구매품으로 보내기</button>`
+                      ) : ''}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>`
+          : `<p class="text-xs py-8 text-center" style="color: var(--ink-soft);">진행 중인 직구·배대지 물건이 없습니다. 위에서 주문 내역을 등록해 보세요!</p>`;
+
+        container.innerHTML = `
+          <div class="max-w-[1240px] mx-auto space-y-5">
+            <!-- 관세 안전선 요약 -->
+            <div class="cozy-card rounded-2xl p-4 sm:p-5 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 class="text-sm sm:text-base font-bold">🛃 배대지 묶음별 합산과세 안전선 체크</h3>
+                  <p class="text-[11px]" style="color: var(--ink-soft);">같은 배대지 묶음 이름을 가진 미수령 상품들의 금액을 자동 합산합니다.</p>
+                </div>
+                <button type="button" onclick="toggleShowDoneDirectBuy()" class="px-3 py-1.5 rounded-xl cozy-btn text-xs font-bold">
+                  ${showDoneDirectBuy ? '진행 중인 건만 보기' : `수령완료 포함 전체보기 (${st.orders.length})`}
+                </button>
+              </div>
+              ${bundleGaugesHTML || `<p class="text-xs py-2" style="color: var(--ink-soft);">직구 상품을 등록하면 묶음별 면세 한도(USD 150 / 200) 게이지가 여기에 표시됩니다.</p>`}
+            </div>
+
+            <!-- 새 직구 등록 폼 -->
+            <div class="cozy-card rounded-2xl p-4 sm:p-5 space-y-3">
+              <p class="text-xs sm:text-sm font-bold">➕ 새 직구 · 배대지 상품 등록</p>
+              <div class="grid grid-cols-2 sm:grid-cols-6 gap-2.5 items-end">
+                <div class="col-span-2">
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">상품명</label>
+                  <input id="dbuy-title" type="text" placeholder="예: 치이카와 마스코트 3종" class="w-full px-3 py-1.5 rounded-xl theme-input text-xs font-bold" />
+                </div>
+                <div>
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">쇼핑몰·배대지</label>
+                  <input id="dbuy-shop" type="text" placeholder="예: 메루카리/타오바오" class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold" />
+                </div>
+                <div>
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">합배송 묶음명</label>
+                  <input id="dbuy-bundle" type="text" value="1차 배대지" class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold" />
+                </div>
+                <div>
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">통화 · 결제액</label>
+                  <div class="flex gap-1">
+                    <select id="dbuy-cur" class="px-1.5 py-1.5 rounded-xl theme-input text-xs font-bold">
+                      <option value="JPY">JPY</option>
+                      <option value="CNY">CNY</option>
+                      <option value="USD">USD</option>
+                      <option value="KRW">KRW</option>
+                      <option value="EUR">EUR</option>
+                    </select>
+                    <input id="dbuy-amt" type="number" step="any" min="0" placeholder="4500" class="w-full min-w-0 px-2 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums" />
+                  </div>
+                </div>
+                <div>
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">면세 기준</label>
+                  <select id="dbuy-limit" class="w-full px-2 py-1.5 rounded-xl theme-input text-xs font-bold">
+                    <option value="150">일반 (USD 150)</option>
+                    <option value="200">미국 목록 (USD 200)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <input id="dbuy-track" type="text" placeholder="운송장 번호 · 메모 (선택)" class="flex-1 min-w-[180px] px-3 py-1.5 rounded-xl theme-input text-xs" />
+                <button type="button" onclick="addDirectBuyOrder()" class="px-4 py-2 rounded-xl cozy-btn accent-btn text-xs font-bold shrink-0">
+                  + 직구 트래커 추가
+                </button>
+              </div>
+            </div>
+
+            <!-- 카드 목록 -->
+            ${listHTML}
+          </div>
+        `;
+      }
+
+      // ---------- 2. 중고 판매 · 양도 정산장 액션 ----------
+      window.addResaleItem = function () {
+        const st = ensureDirectBuyState();
+        const title = (document.getElementById('rs-title')?.value || '').trim();
+        const platform = (document.getElementById('rs-platform')?.value || '').trim() || '양도·중고';
+        const buyPrice = Math.round(Number(document.getElementById('rs-buy')?.value) || 0);
+        const sellPrice = Math.round(Number(document.getElementById('rs-sell')?.value) || 0);
+        const shipFee = Math.round(Number(document.getElementById('rs-fee')?.value) || 0);
+        const depositTo = document.getElementById('rs-deposit')?.value || '';
+
+        if (!title || sellPrice <= 0) return showToast('양도 품목명과 판매 가격을 입력해 주세요.');
+
+        const netAmount = sellPrice - shipFee;
+        const profit = netAmount - buyPrice;
+
+        // 선택 계좌·선불카드·현금에 판매 회수금 자동 반영
+        let depositLabel = '';
+        if (depositTo.startsWith('pm:')) {
+          const pm = (state?.budget?.paymentMethods || []).find(m => m.id === depositTo.slice(3));
+          if (pm) {
+            pm.initialBalance = (Number(pm.initialBalance) || 0) + netAmount;
+            depositLabel = pm.name;
+          }
+        } else if (depositTo.startsWith('asset:')) {
+          const assets = state?.budget?.assets || state?.budget?.assetAccounts || [];
+          const ac = assets.find(a => a.id === depositTo.slice(6));
+          if (ac) {
+            ac.balance = (Number(ac.balance) || 0) + netAmount;
+            depositLabel = ac.name;
+          }
+        }
+
+        st.resale.unshift({
+          id: 'rs_' + Date.now(),
+          date: todayStr(),
+          title,
+          platform,
+          buyPrice,
+          sellPrice,
+          shipFee,
+          netAmount,
+          profit,
+          depositKey: depositTo,
+          depositLabel,
+          done: true
+        });
+
+        if (typeof saveState === 'function') saveState();
+        renderResaleView();
+        if (typeof showToast === 'function') showToast(`📦 양도 정산 완료! 순회수금 ₩${netAmount.toLocaleString('ko-KR')}`);
+      };
+
+      window.deleteResaleItem = function (id) {
+        const st = ensureDirectBuyState();
+        const idx = st.resale.findIndex(r => r.id === id);
+        if (idx === -1) return;
+        const item = st.resale[idx];
+
+        if (item.depositKey?.startsWith('pm:')) {
+          const pm = (state?.budget?.paymentMethods || []).find(m => m.id === item.depositKey.slice(3));
+          if (pm) pm.initialBalance = (Number(pm.initialBalance) || 0) - item.netAmount;
+        } else if (item.depositKey?.startsWith('asset:')) {
+          const assets = state?.budget?.assets || state?.budget?.assetAccounts || [];
+          const ac = assets.find(a => a.id === item.depositKey.slice(6));
+          if (ac) ac.balance = Math.max(0, (Number(ac.balance) || 0) - item.netAmount);
+        }
+
+        st.resale.splice(idx, 1);
+        if (typeof saveState === 'function') saveState();
+        renderResaleView();
+      };
+
+      window.fillResaleFromOwned = function (sel) {
+        const idx = Number(sel.value);
+        const ownedList = (state?.wish?.items || []).filter(i => i.status === 'owned');
+        const picked = ownedList[idx];
+        if (!picked) return;
+        const tEl = document.getElementById('rs-title');
+        const bEl = document.getElementById('rs-buy');
+        if (tEl) tEl.value = picked.name || picked.title || '';
+        if (bEl) bEl.value = Number(picked.price) || 0;
+      };
+
+      function renderResaleView() {
+        const container = document.getElementById('wish-content');
+        if (!container) return;
+        const st = ensureDirectBuyState();
+
+        const totalRecovered = st.resale.reduce((s, r) => s + (Number(r.netAmount) || 0), 0);
+        const totalProfit = st.resale.reduce((s, r) => s + (Number(r.profit) || 0), 0);
+
+        const ownedList = (state?.wish?.items || []).filter(i => i.status === 'owned');
+        const pms = (state?.budget?.paymentMethods || []).filter(m => m.type === 'cash' || m.type === 'voucher');
+        const assets = (state?.budget?.assets || state?.budget?.assetAccounts || []).filter(a => a.type !== 'loan' && a.type !== 'minus');
+
+        container.innerHTML = `
+          <div class="max-w-[1240px] mx-auto space-y-5">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div class="cozy-card rounded-2xl p-4">
+                <p class="text-xs font-bold" style="color: var(--ink-soft);">💰 누적 양도·중고 순회수 금액</p>
+                <p class="text-xl sm:text-2xl font-bold tabular-nums mt-0.5 text-emerald-600">₩${totalRecovered.toLocaleString('ko-KR')}</p>
+              </div>
+              <div class="cozy-card rounded-2xl p-4">
+                <p class="text-xs font-bold" style="color: var(--ink-soft);">📊 원가 대비 누적 손익</p>
+                <p class="text-xl sm:text-2xl font-bold tabular-nums mt-0.5 ${totalProfit >= 0 ? 'text-emerald-600' : 'text-rose-500'}">
+                  ${totalProfit >= 0 ? '+' : ''}₩${totalProfit.toLocaleString('ko-KR')}
+                </p>
+              </div>
+            </div>
+
+            <div class="cozy-card rounded-2xl p-4 sm:p-5 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <p class="text-xs sm:text-sm font-bold">📦 양도 · 중고 판매 정산 기록</p>
+                ${ownedList.length > 0 ? `
+                  <select onchange="fillResaleFromOwned(this)" class="px-2.5 py-1 rounded-xl theme-input text-xs font-bold">
+                    <option value="">🎁 내 구매품에서 불러오기...</option>
+                    ${ownedList.map((it, idx) => `<option value="${idx}">${esc(it.name || it.title)} (원가 ₩${(Number(it.price) || 0).toLocaleString()})</option>`).join('')}
+                  </select>
+                ` : ''}
+              </div>
+
+              <div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5 items-end">
+                <div class="col-span-2 sm:col-span-1">
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">품목명</label>
+                  <input id="rs-title" type="text" placeholder="예: 중복 가챠 굿즈" class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold" />
+                </div>
+                <div>
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">거래처</label>
+                  <input id="rs-platform" type="text" placeholder="번개장터·트위터·당근" class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold" />
+                </div>
+                <div>
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">구매 원가(원)</label>
+                  <input id="rs-buy" type="number" min="0" step="500" placeholder="0" class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums" />
+                </div>
+                <div>
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">판매가(원)</label>
+                  <input id="rs-sell" type="number" min="0" step="500" placeholder="15000" class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums" />
+                </div>
+                <div>
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">내가 부담한 택배·수수료</label>
+                  <input id="rs-fee" type="number" min="0" step="100" value="0" class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums" />
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <select id="rs-deposit" class="px-3 py-1.5 rounded-xl theme-input text-xs font-bold">
+                  <option value="">입금 계좌 연동 안 함 (정산 기록만)</option>
+                  ${pms.map(m => `<option value="pm:${esc(m.id)}">[결제수단 잔액+] ${esc(m.name)}</option>`).join('')}
+                  ${assets.map(a => `<option value="asset:${esc(a.id)}">[자산계좌 잔액+] ${esc(a.name)}</option>`).join('')}
+                </select>
+                <button type="button" onclick="addResaleItem()" class="px-4 py-2 rounded-xl cozy-btn accent-btn text-xs font-bold">
+                  + 정산 등록
+                </button>
+              </div>
+            </div>
+
+            <div class="cozy-card rounded-2xl p-4 sm:p-5 space-y-2.5">
+              <h4 class="text-sm font-bold pb-2" style="border-bottom: 1px solid var(--line-subtle);">📋 양도·판매 내역 (${st.resale.length}건)</h4>
+              ${st.resale.length > 0 ? st.resale.map(r => `
+                <div class="p-3 rounded-xl cozy-sub-card flex items-center justify-between gap-2 text-xs">
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-1.5">
+                      <span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[10px] font-bold">${esc(r.platform)}</span>
+                      <span class="text-[11px] tabular-nums" style="color: var(--ink-soft);">${esc(r.date)}</span>
+                      ${r.depositLabel ? `<span class="text-[10px] px-1.5 py-0.5 rounded cozy-card font-bold">→ ${esc(r.depositLabel)} 입금됨</span>` : ''}
+                    </div>
+                    <p class="font-bold mt-1 truncate">${esc(r.title)}</p>
+                  </div>
+                  <div class="text-right shrink-0">
+                    <p class="font-bold tabular-nums text-emerald-600">+₩${Number(r.netAmount).toLocaleString('ko-KR')}</p>
+                    <p class="text-[10.5px] tabular-nums" style="color: var(--ink-soft);">
+                      원가 ₩${Number(r.buyPrice).toLocaleString()} · 손익 ${r.profit >= 0 ? '+' : ''}₩${Number(r.profit).toLocaleString()}
+                    </p>
+                  </div>
+                  <button type="button" onclick="deleteResaleItem('${r.id}')" class="text-red-400 hover:text-red-600 px-1 font-bold">✕</button>
+                </div>
+              `).join('') : `<p class="text-xs py-6 text-center" style="color: var(--ink-soft);">아직 등록된 양도·중고 정산 내역이 없습니다.</p>`}
+            </div>
+          </div>
+        `;
+      }
+
+      const origRenderWish = window.renderWish;
+      if (typeof origRenderWish === 'function' && !origRenderWish.__step1Hooked) {
+        window.renderWish = function () {
+          const ret = origRenderWish.apply(this, arguments);
+          injectWishExtraTabs();
+          if (activeCustomWishTab === 'directbuy') renderDirectBuyView();
+          else if (activeCustomWishTab === 'resale') renderResaleView();
+          return ret;
+        };
+        window.renderWish.__step1Hooked = true;
+      }
+
+      function bootStep1() {
+        injectWishExtraTabs();
+        const wishWin = document.getElementById('window-wish');
+        if (wishWin) {
+          new MutationObserver(() => injectWishExtraTabs()).observe(wishWin, { childList: true, subtree: false });
+        }
+      }
+
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootStep1);
+      else bootStep1();
+    })();
+
+    // ==================== [신기능 3단계] 데일리 심플 타임캡슐 & 랜덤 추억 폴라로이드 뽑기 ====================
+    (function applyStep3TimeCapsuleAndRandomMemoryPatch() {
+      const esc = (s) => (typeof escapeHtml === 'function'
+        ? escapeHtml(String(s ?? ''))
+        : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
+
+      function getValidDailyEntries() {
+        return Object.entries(state?.daily || {}).filter(([, v]) =>
+          v && ((v.text && v.text.trim()) || v.mood || (Array.isArray(v.photos) && v.photos.length > 0))
+        );
+      }
+
+      // 1) 다이어리 상단 바에 [🎲 랜덤추억] 버튼 주입
+      function injectRandomMemoryButton() {
+        const anchor = document.getElementById('diary-pixel-receipt-btn') ||
+                       document.querySelector('#window-diary button[onclick*="jumpToTodayInCurrentTab"]');
+        if (!anchor || document.getElementById('diary-random-memory-btn')) return;
+
+        const btn = document.createElement('button');
+        btn.id = 'diary-random-memory-btn';
+        btn.type = 'button';
+        btn.className = 'px-2.5 py-1.5 rounded-xl cozy-btn text-xs font-bold shrink-0';
+        btn.textContent = '🎲 랜덤추억';
+        btn.onclick = () => openRandomMemoryModal();
+        anchor.insertAdjacentElement('afterend', btn);
+      }
+
+      // 2) 랜덤 추억 폴라로이드 뽑기 모달
+      window.openRandomMemoryModal = function () {
+        const all = getValidDailyEntries();
+        if (all.length === 0) {
+          if (typeof showToast === 'function') showToast('아직 쌓인 데일리 일기가 없어요! 오늘 첫 기록을 남겨보세요 ✨');
+          return;
+        }
+
+        let modal = document.getElementById('random-memory-modal');
+        if (!modal) {
+          modal = document.createElement('div');
+          modal.id = 'random-memory-modal';
+          modal.className = 'hidden fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4 select-text';
+          modal.onclick = (e) => { if (e.target === modal) modal.classList.add('hidden'); };
+          modal.innerHTML = `
+            <div class="os-window w-full max-w-sm rounded-2xl p-5 space-y-4" onclick="event.stopPropagation()">
+              <div class="flex items-center justify-between pb-2" style="border-bottom: 1px solid var(--line-subtle);">
+                <h3 class="text-sm sm:text-base font-bold">🎲 랜덤 추억 폴라로이드</h3>
+                <button type="button" onclick="document.getElementById('random-memory-modal').classList.add('hidden')" class="text-xs font-bold px-2 py-1">✕</button>
+              </div>
+              <div id="random-memory-card-slot"></div>
+              <div class="grid grid-cols-2 gap-2">
+                <button type="button" onclick="openRandomMemoryModal()" class="py-2 rounded-xl cozy-btn text-xs font-bold">🔄 다른 추억 뽑기</button>
+                <button type="button" id="random-memory-jump-btn" class="py-2 rounded-xl cozy-btn accent-btn text-xs font-bold">📖 그날 일기 열기</button>
+              </div>
+            </div>
+          `;
+          document.body.appendChild(modal);
+        }
+
+        const [dk, entry] = all[Math.floor(Math.random() * all.length)];
+        const moodObj = (typeof MOOD_LIST !== 'undefined' ? MOOD_LIST : []).find(m => m.id === entry.mood);
+        const photo = Array.isArray(entry.photos) && entry.photos[0] ? entry.photos[0] : '';
+        const textPreview = (entry.text || '').trim() || '(사진 · 감정으로 남긴 추억)';
+
+        const slot = document.getElementById('random-memory-card-slot');
+        if (slot) {
+          slot.innerHTML = `
+            <div class="bg-white p-3 pb-5 border border-black/15 shadow-md space-y-3" style="border-radius: 0 !important; color:#3B302A;">
+              ${photo
+                ? `<div class="w-full aspect-square overflow-hidden bg-[#F4EFE7] border border-black/5">
+                     <img src="${photo}" alt="추억 사진" class="w-full h-full object-cover" style="border-radius:0!important;" />
+                   </div>`
+                : `<div class="w-full py-8 flex flex-col items-center justify-center gap-1.5" style="background-color:${moodObj ? moodObj.bg : '#F4EFE7'};">
+                     ${moodObj ? `<div class="scale-150">${moodObj.svg}</div>` : `<span class="text-2xl">📔</span>`}
+                     <span class="text-xs font-bold opacity-75">${esc(dk)}</span>
+                   </div>`
+              }
+              <div class="space-y-1.5 px-0.5">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-xs font-bold tabular-nums">${esc(dk)}</span>
+                  ${moodObj ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold" style="background-color:${moodObj.bg};">${moodObj.label}</span>` : ''}
+                </div>
+                <p class="text-xs leading-relaxed line-clamp-3" style="color:#5C4D44;">${esc(textPreview)}</p>
+              </div>
+            </div>
+          `;
+        }
+
+        const jumpBtn = document.getElementById('random-memory-jump-btn');
+        if (jumpBtn) {
+          jumpBtn.onclick = () => {
+            modal.classList.add('hidden');
+            if (typeof jumpToDaily === 'function') jumpToDaily(dk);
+          };
+        }
+
+        modal.classList.remove('hidden');
+      };
+
+      // 3) 데일리 일기장 위쪽에 일기장과 동일한 폭의 심플 흰색 박스로 표시
+      function injectTimeCapsuleBanner() {
+        if (typeof currentTab === 'undefined' || currentTab !== 'daily') return;
+        const container = document.getElementById('diary-content');
+        if (!container || document.getElementById('daily-timecapsule-banner')) return;
+
+        const curD = typeof cursorDate !== 'undefined' ? cursorDate : new Date();
+        const curKey = typeof formatDateKey === 'function' ? formatDateKey(curD) : '';
+        const mmdd = curKey.slice(5); // 'MM-DD'
+
+        // 한 달 전 날짜 계산 (말일 날짜 밀림 방지)
+        const prevMonthBase = new Date(curD.getFullYear(), curD.getMonth() - 1, 1);
+        const maxDayPrev = new Date(prevMonthBase.getFullYear(), prevMonthBase.getMonth() + 1, 0).getDate();
+        const prevMonthDate = new Date(prevMonthBase.getFullYear(), prevMonthBase.getMonth(), Math.min(curD.getDate(), maxDayPrev));
+        const prevMonthKey = typeof formatDateKey === 'function' ? formatDateKey(prevMonthDate) : '';
+
+        const capsules = [];
+        getValidDailyEntries().forEach(([dk, entry]) => {
+          if (dk === curKey) return;
+          if (dk.slice(5) === mmdd && dk.slice(0, 4) !== curKey.slice(0, 4)) {
+            const yrDiff = Number(curKey.slice(0, 4)) - Number(dk.slice(0, 4));
+            capsules.push({ label: yrDiff > 0 ? `${yrDiff}년 전 오늘` : `${dk.slice(0, 4)}년 오늘`, dk, entry });
+          } else if (dk === prevMonthKey) {
+            capsules.push({ label: '한 달 전 오늘', dk, entry });
+          }
+        });
+
+        if (capsules.length === 0) return;
+
+        // 아래 데일리 일기장 박스의 가로 폭(max-width & 중앙 정렬)과 100% 일치시킴
+        const targetBox = container.firstElementChild;
+        const widthClasses = targetBox
+          ? Array.from(targetBox.classList).filter(c => /^(max-w-|mx-auto)/.test(c)).join(' ')
+          : 'max-w-3xl mx-auto';
+
+        const wrap = document.createElement('div');
+        wrap.id = 'daily-timecapsule-banner';
+        wrap.className = `w-full mb-3 space-y-2 ${widthClasses}`.trim();
+
+        if (targetBox) {
+          const cs = window.getComputedStyle(targetBox);
+          if (cs.maxWidth && cs.maxWidth !== 'none') {
+            wrap.style.maxWidth = cs.maxWidth;
+            wrap.style.marginLeft = 'auto';
+            wrap.style.marginRight = 'auto';
+          }
+        }
+
+        wrap.innerHTML = capsules.slice(0, 3).map(c => {
+          const snippet = (c.entry.text || '').replace(/\s+/g, ' ').trim() || '(사진 · 기분 기록)';
+          return `
+            <div onclick="jumpToDaily('${c.dk}')"
+                 class="cozy-card rounded-2xl px-4 py-3 cursor-pointer hover:opacity-85 transition-opacity flex items-center gap-2.5 text-xs">
+              <span class="px-2 py-0.5 rounded-lg accent-btn text-[11px] font-bold shrink-0 tabular-nums">${esc(c.label)} · ${esc(c.dk)}</span>
+              <p class="truncate font-bold min-w-0 flex-1">${esc(snippet)}</p>
+            </div>
+          `;
+        }).join('');
+
+        if (targetBox) targetBox.insertAdjacentElement('beforebegin', wrap);
+        else container.prepend(wrap);
+      }
+
+      const origRenderDiary = window.renderDiary;
+      if (typeof origRenderDiary === 'function' && !origRenderDiary.__step3Hooked) {
+        window.renderDiary = function () {
+          const ret = origRenderDiary.apply(this, arguments);
+          injectRandomMemoryButton();
+          injectTimeCapsuleBanner();
+          return ret;
+        };
+        window.renderDiary.__step3Hooked = true;
+      }
+
+      function bootStep3() {
+        injectRandomMemoryButton();
+        injectTimeCapsuleBanner();
+      }
+
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootStep3);
+      else bootStep3();
+    })();
 
   </script>
 </body>
