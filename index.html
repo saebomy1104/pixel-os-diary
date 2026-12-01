@@ -29570,6 +29570,141 @@
       }
     })();
 
+    // ==================== [영구 로그인 패치] Cloudflare Worker 자동 토큰 연장 ====================
+    (function applyPersistentGoogleLoginPatch() {
+      const WORKER_URL = 'https://diary-auth.saebomy961104.workers.dev';
+      const REFRESH_KEY = 'cozy_google_refresh_token_v1';
+
+      let savedCallback = null;
+      let autoRefreshTimer = null;
+
+      function getSavedRefreshToken() {
+        try { return localStorage.getItem(REFRESH_KEY) || ''; } catch (e) { return ''; }
+      }
+      function setSavedRefreshToken(tok) {
+        try {
+          if (tok) localStorage.setItem(REFRESH_KEY, tok);
+          else localStorage.removeItem(REFRESH_KEY);
+        } catch (e) {}
+      }
+
+      async function silentRefreshAccessToken() {
+        const rt = getSavedRefreshToken();
+        if (!rt || !savedCallback) return false;
+        try {
+          const res = await fetch(`${WORKER_URL}/refresh`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refresh_token: rt })
+          });
+          const data = await res.json();
+          if (data && data.access_token) {
+            savedCallback({
+              access_token: data.access_token,
+              expires_in: data.expires_in || 3599
+            });
+            scheduleNextRefresh(data.expires_in || 3599);
+            return true;
+          }
+          if (data && data.error === 'invalid_grant') {
+            setSavedRefreshToken('');
+          }
+        } catch (e) {}
+        return false;
+      }
+
+      function scheduleNextRefresh(expiresInSec) {
+        if (autoRefreshTimer) clearTimeout(autoRefreshTimer);
+        const delayMs = Math.max(60000, (Number(expiresInSec) - 300) * 1000);
+        autoRefreshTimer = setTimeout(() => {
+          silentRefreshAccessToken();
+        }, delayMs);
+      }
+
+      function hookGoogleOAuthClient() {
+        if (!window.google?.accounts?.oauth2?.initTokenClient) return false;
+        if (window.google.accounts.oauth2.initTokenClient.__persistentHooked) return true;
+
+        window.google.accounts.oauth2.initTokenClient = function (config) {
+          savedCallback = config.callback;
+
+          const codeClient = window.google.accounts.oauth2.initCodeClient({
+            client_id: config.client_id,
+            scope: config.scope,
+            ux_mode: 'popup',
+            callback: async (resp) => {
+              if (!resp || !resp.code) return;
+              try {
+                const res = await fetch(`${WORKER_URL}/auth`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ code: resp.code })
+                });
+                const data = await res.json();
+                if (data && data.access_token) {
+                  if (data.refresh_token) setSavedRefreshToken(data.refresh_token);
+                  if (typeof savedCallback === 'function') {
+                    savedCallback({
+                      access_token: data.access_token,
+                      expires_in: data.expires_in || 3599
+                    });
+                  }
+                  scheduleNextRefresh(data.expires_in || 3599);
+                } else if (typeof showToast === 'function') {
+                  showToast('구글 영구 로그인 연결에 실패했습니다.');
+                }
+              } catch (e) {
+                if (typeof showToast === 'function') showToast('인증 서버 연결 오류');
+              }
+            }
+          });
+
+          if (getSavedRefreshToken()) {
+            setTimeout(() => silentRefreshAccessToken(), 300);
+          }
+
+          return {
+            requestAccessToken: async (opts) => {
+              if (opts?.prompt === '' || opts?.prompt === 'none') {
+                const ok = await silentRefreshAccessToken();
+                if (ok) return;
+              }
+              codeClient.requestCode();
+            }
+          };
+        };
+
+        window.google.accounts.oauth2.initTokenClient.__persistentHooked = true;
+        return true;
+      }
+
+      const origLogout = window.logoutGoogleAccount;
+      if (typeof origLogout === 'function' && !origLogout.__persistentHooked) {
+        window.logoutGoogleAccount = function () {
+          setSavedRefreshToken('');
+          if (autoRefreshTimer) clearTimeout(autoRefreshTimer);
+          return origLogout.apply(this, arguments);
+        };
+        window.logoutGoogleAccount.__persistentHooked = true;
+      }
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && getSavedRefreshToken()) {
+          const exp = typeof googleCloudRuntime !== 'undefined' ? (googleCloudRuntime.expiresAt || 0) : 0;
+          if (Date.now() > exp - 120000) {
+            silentRefreshAccessToken();
+          }
+        }
+      });
+
+      if (!hookGoogleOAuthClient()) {
+        const timer = setInterval(() => {
+          if (hookGoogleOAuthClient()) clearInterval(timer);
+        }, 150);
+        setTimeout(() => clearInterval(timer), 15000);
+      }
+    })();
+
 
   </script>
 </body>
