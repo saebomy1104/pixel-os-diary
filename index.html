@@ -29860,7 +29860,7 @@
         });
       }
 
-      // 2) 선불카드(voucher) 카드 하단에 [⚡ 잔액 충전] 버튼 주입
+      // 2) 선불카드(voucher) 카드 맨 아래 줄에 단독 풀폭 [⚡ 잔액 충전] 버튼 주입
       function injectPrepaidTopupButtons() {
         const budgetContent = document.getElementById('budget-content');
         if (!budgetContent) return;
@@ -29879,7 +29879,7 @@
           const actionRow = recBtn.parentElement;
           const cardWrap = actionRow?.parentElement;
           if (!actionRow || !cardWrap) return;
-          if (actionRow.querySelector('.prepaid-topup-trigger-btn')) return;
+          if (cardWrap.querySelector('.prepaid-topup-trigger-row')) return;
 
           // 카드 내부 onclick 속성이나 카드 제목으로 어떤 선불카드인지 매칭
           const htmlSnap = cardWrap.innerHTML || '';
@@ -29890,20 +29890,24 @@
           }
           if (!matchedPm) return;
 
+          const topupRow = document.createElement('div');
+          topupRow.className = 'prepaid-topup-trigger-row pt-2 mt-1';
+
           const topupBtn = document.createElement('button');
           topupBtn.type = 'button';
-          topupBtn.className = 'prepaid-topup-trigger-btn px-2 py-0.5 rounded-lg text-[11px] sm:text-xs font-bold transition-all hover:opacity-80';
+          topupBtn.className = 'prepaid-topup-trigger-btn w-full py-1.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition-all hover:opacity-85';
           topupBtn.style.backgroundColor = 'var(--accent-soft)';
           topupBtn.style.color = 'var(--accent)';
-          topupBtn.style.border = '1px solid color-mix(in srgb, var(--accent) 30%, transparent)';
+          topupBtn.style.border = '1px solid color-mix(in srgb, var(--accent) 28%, transparent)';
           topupBtn.textContent = '⚡ 잔액 충전';
           topupBtn.onclick = function (e) {
             e.stopPropagation();
             openPrepaidTopupModal(matchedPm.id);
           };
 
-          // '+ 이 수단으로 기록' 바로 오른쪽에 배치
-          recBtn.insertAdjacentElement('afterend', topupBtn);
+          topupRow.appendChild(topupBtn);
+          // '+ 이 수단으로 기록 / 내역 보기 →' 줄 바로 아래에 배치
+          actionRow.insertAdjacentElement('afterend', topupRow);
         });
       }
 
