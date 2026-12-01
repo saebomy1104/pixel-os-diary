@@ -33198,6 +33198,548 @@
       else bootMultiDayPatch();
     })();
 
+    // ==================== [클라우드 동기화 방어막 & 드라이브 이전 버전 복구 패치] ====================
+    (function applyCloudSyncOverwriteGuardAndRevisionRecovery() {
+      const LAST_SYNC_MTIME_KEY = 'cozy_cloud_last_known_mtime_v1';
+      let bootSyncCheckFinished = false;
+      let isPullingFromCloud = false;
+      let conflictModalOpen = false;
+      let lastWakeCheckAt = 0;
+
+      const esc = (s) => (typeof escapeHtml === 'function'
+        ? escapeHtml(String(s ?? ''))
+        : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
+
+      function getSavedRemoteMtime() {
+        try { return Number(localStorage.getItem(LAST_SYNC_MTIME_KEY)) || 0; } catch (e) { return 0; }
+      }
+      function setSavedRemoteMtime(ms) {
+        try { if (ms > 0) localStorage.setItem(LAST_SYNC_MTIME_KEY, String(ms)); } catch (e) {}
+      }
+
+      function getAccessToken() {
+        return (typeof googleCloudRuntime !== 'undefined' && googleCloudRuntime?.accessToken) ? googleCloudRuntime.accessToken : '';
+      }
+
+      function formatKstTime(isoOrMs) {
+        if (!isoOrMs) return '기록 없음';
+        const d = new Date(isoOrMs);
+        if (isNaN(d.getTime())) return String(isoOrMs);
+        return d.toLocaleString('ko-KR', {
+          year: 'numeric', month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', second: '2-digit'
+        });
+      }
+
+      // 1) 구글 드라이브 appDataFolder 내 백업 파일 메타데이터 조회
+      async function fetchDriveBackupFilesMeta() {
+        const token = getAccessToken();
+        if (!token) return [];
+        try {
+          const url = 'https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&pageSize=20&orderBy=modifiedTime desc&fields=files(id,name,modifiedTime,size)';
+          const res = await fetch(url, {
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          if (!res.ok) return [];
+          const data = await res.json();
+          return Array.isArray(data?.files) ? data.files : [];
+        } catch (e) {
+          return [];
+        }
+      }
+
+      async function getPrimaryDriveBackupMeta() {
+        const files = await fetchDriveBackupFilesMeta();
+        // 스냅샷 보관용 파일(cozy_safety_snap_)을 제외한 메인 백업 파일 탐색
+        return files.find(f => f.name && !f.name.startsWith('cozy_safety_snap_')) || files[0] || null;
+      }
+
+      // 2) 덮어쓰기 직전 서버에 롤링 안전 스냅샷 3개 자동 보관 (구글 리비전 병합 대비 이중 안전망)
+      async function saveRollingCloudSafetySnapshot() {
+        const token = getAccessToken();
+        if (!token || typeof state === 'undefined') return;
+        try {
+          const files = await fetchDriveBackupFilesMeta();
+          const snaps = files.filter(f => f.name && f.name.startsWith('cozy_safety_snap_'));
+          const todayHourKey = new Date().toISOString().slice(0, 13).replace(/[-T:]/g, '');
+          const targetName = `cozy_safety_snap_${todayHourKey}.json`;
+
+          // 같은 시간대에 이미 스냅샷이 있으면 생략 (과도한 API 호출 방지)
+          if (snaps.some(s => s.name === targetName)) return;
+
+          const metadata = { name: targetName, parents: ['appDataFolder'] };
+          const payload = JSON.stringify({
+            savedAt: new Date().toISOString(),
+            state
+          });
+
+          const boundary = '-------CozySnapBoundary' + Date.now();
+          const body =
+            `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
+            JSON.stringify(metadata) +
+            `\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n` +
+            payload +
+            `\r\n--${boundary}--`;
+
+          await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': `multipart/related; boundary=${boundary}`
+            },
+            body
+          });
+
+          // 오래된 스냅샷 정리 (최근 5개만 유지)
+          if (snaps.length >= 5) {
+            for (const old of snaps.slice(4)) {
+              fetch(`https://www.googleapis.com/drive/v3/files/${old.id}`, {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${token}` }
+              }).catch(() => {});
+            }
+          }
+        } catch (e) {}
+      }
+
+      // 3) 다른 기기에서 작성한 더 최신 백업이 감지됐을 때 띄우는 보호 모달
+      function showCloudConflictProtectModal(remoteMeta) {
+        if (conflictModalOpen) return;
+        conflictModalOpen = true;
+
+        const remoteMs = Date.parse(remoteMeta.modifiedTime) || 0;
+        const localLastMs = getSavedRemoteMtime();
+
+        let modal = document.getElementById('cloud-conflict-guard-modal');
+        if (!modal) {
+          modal = document.createElement('div');
+          modal.id = 'cloud-conflict-guard-modal';
+          modal.className = 'fixed inset-0 z-[99990] bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4 select-text';
+          document.body.appendChild(modal);
+        }
+
+        modal.classList.remove('hidden');
+        modal.innerHTML = `
+          <div class="os-window w-full max-w-md rounded-2xl p-5 sm:p-6 space-y-4">
+            <div class="space-y-1">
+              <span class="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-bold">🛡️ 덮어쓰기 자동 차단됨</span>
+              <h3 class="text-base sm:text-lg font-bold pt-1">다른 기기에서 저장된 최신 백업이 있어요!</h3>
+              <p class="text-xs leading-relaxed" style="color: var(--ink-mid);">
+                회사나 스마트폰에서 더 최근에 작성한 구글 드라이브 백업이 감지되어, 현재 PC의 이전 데이터가 덮어쓰지 않도록 자동 차단했습니다.
+              </p>
+            </div>
+
+            <div class="p-3.5 rounded-xl cozy-sub-card space-y-1.5 text-xs">
+              <div class="flex justify-between gap-2">
+                <span style="color: var(--ink-soft);">☁️ 드라이브 최신 백업 시각</span>
+                <b style="color: var(--accent);">${esc(formatKstTime(remoteMs))}</b>
+              </div>
+              <div class="flex justify-between gap-2">
+                <span style="color: var(--ink-soft);">💻 이 기기 마지막 동기화</span>
+                <b>${localLastMs ? esc(formatKstTime(localLastMs)) : '기록 없음 (이전 상태)'}</b>
+              </div>
+            </div>
+
+            <div class="space-y-2 pt-1">
+              <button type="button" id="cg-pull-latest-btn"
+                      class="w-full py-2.5 px-4 rounded-xl cozy-btn accent-btn text-xs sm:text-sm font-bold">
+                ☁️ 최신 클라우드 백업 불러오기 (권장)
+              </button>
+              <button type="button" id="cg-export-then-pull-btn"
+                      class="w-full py-2 px-4 rounded-xl cozy-btn text-xs font-bold">
+                💾 현재 PC 상태도 파일(.json)로 저장한 뒤 최신본 불러오기
+              </button>
+              <button type="button" id="cg-force-overwrite-btn"
+                      class="w-full py-1.5 px-3 rounded-xl text-[11px] font-bold text-rose-500 hover:underline">
+                ⚠️ 무시하고 현재 기기 내용으로 클라우드 덮어쓰기
+              </button>
+            </div>
+          </div>
+        `;
+
+        modal.querySelector('#cg-pull-latest-btn').onclick = async () => {
+          modal.classList.add('hidden');
+          conflictModalOpen = false;
+          await pullLatestFromDriveSafely(remoteMs);
+        };
+
+        modal.querySelector('#cg-export-then-pull-btn').onclick = async () => {
+          if (typeof exportFullDiaryBackupFile === 'function') {
+            try { exportFullDiaryBackupFile(); } catch (e) {}
+          }
+          modal.classList.add('hidden');
+          conflictModalOpen = false;
+          await pullLatestFromDriveSafely(remoteMs);
+        };
+
+        modal.querySelector('#cg-force-overwrite-btn').onclick = async () => {
+          if (!window.confirm('정말 클라우드의 최신 기록을 덮어쓰고 현재 화면 내용으로 백업할까요?')) return;
+          setSavedRemoteMtime(remoteMs);
+          bootSyncCheckFinished = true;
+          modal.classList.add('hidden');
+          conflictModalOpen = false;
+          if (typeof origUpload === 'function') {
+            await origUpload(true);
+          }
+        };
+      }
+
+      async function pullLatestFromDriveSafely(knownRemoteMs = 0) {
+        if (typeof origDownload !== 'function') return false;
+        isPullingFromCloud = true;
+        try {
+          await origDownload();
+          const meta = knownRemoteMs ? { modifiedTime: new Date(knownRemoteMs).toISOString() } : await getPrimaryDriveBackupMeta();
+          if (meta?.modifiedTime) {
+            setSavedRemoteMtime(Date.parse(meta.modifiedTime) || Date.now());
+          } else {
+            setSavedRemoteMtime(Date.now());
+          }
+          bootSyncCheckFinished = true;
+          if (typeof showToast === 'function') showToast('☁️ 다른 기기에서 작성한 최신 기록을 동기화했습니다!');
+          return true;
+        } catch (e) {
+          return false;
+        } finally {
+          isPullingFromCloud = false;
+        }
+      }
+
+      // 4) 다운로드 & 업로드 원본 함수 가로채기 (덮어쓰기 원천 봉쇄)
+      const origDownload = window.syncDownloadStateFromGoogleDrive;
+      if (typeof origDownload === 'function' && !origDownload.__overwriteGuardHooked) {
+        window.syncDownloadStateFromGoogleDrive = async function () {
+          isPullingFromCloud = true;
+          try {
+            const res = await origDownload.apply(this, arguments);
+            const meta = await getPrimaryDriveBackupMeta();
+            if (meta?.modifiedTime) {
+              setSavedRemoteMtime(Date.parse(meta.modifiedTime) || Date.now());
+            }
+            bootSyncCheckFinished = true;
+            return res;
+          } finally {
+            isPullingFromCloud = false;
+          }
+        };
+        window.syncDownloadStateFromGoogleDrive.__overwriteGuardHooked = true;
+      }
+
+      const origUpload = window.syncUploadStateToGoogleDrive;
+      if (typeof origUpload === 'function' && !origUpload.__overwriteGuardHooked) {
+        window.syncUploadStateToGoogleDrive = async function (forceManual) {
+          if (isPullingFromCloud) return;
+
+          const token = getAccessToken();
+          if (!token) return origUpload.apply(this, arguments);
+
+          // (A) 앱 켜자마자 아직 첫 클라우드 확인 전이라면, 업로드 대신 서버 최신본 확인 먼저 수행!
+          if (!bootSyncCheckFinished && !forceManual) {
+            const remoteMeta = await getPrimaryDriveBackupMeta();
+            if (remoteMeta?.modifiedTime) {
+              const remoteMs = Date.parse(remoteMeta.modifiedTime) || 0;
+              const savedMs = getSavedRemoteMtime();
+              if (!savedMs || remoteMs > savedMs + 4000) {
+                await pullLatestFromDriveSafely(remoteMs);
+                return;
+              }
+            }
+            bootSyncCheckFinished = true;
+          }
+
+          // (B) 업로드 직전 다른 기기에서 더 최근에 올린 백업이 있는지 서버 수정시각 검증!
+          const remoteMeta = await getPrimaryDriveBackupMeta();
+          if (remoteMeta?.modifiedTime) {
+            const remoteMs = Date.parse(remoteMeta.modifiedTime) || 0;
+            const savedMs = getSavedRemoteMtime();
+            // 내가 마지막으로 동기화한 시점보다 5초 이상 더 새로운 파일이 서버에 있다면 차단!
+            if (savedMs > 0 && remoteMs > savedMs + 5000) {
+              showCloudConflictProtectModal(remoteMeta);
+              return;
+            }
+            if (savedMs === 0 && !forceManual) {
+              showCloudConflictProtectModal(remoteMeta);
+              return;
+            }
+          }
+
+          // (C) 안전한 정상 업로드 진행 전 시간대별 스냅샷 보관 후 업로드
+          await saveRollingCloudSafetySnapshot();
+          const res = await origUpload.apply(this, arguments);
+
+          const afterMeta = await getPrimaryDriveBackupMeta();
+          if (afterMeta?.modifiedTime) {
+            setSavedRemoteMtime(Date.parse(afterMeta.modifiedTime) || Date.now());
+          } else {
+            setSavedRemoteMtime(Date.now());
+          }
+          bootSyncCheckFinished = true;
+          return res;
+        };
+        window.syncUploadStateToGoogleDrive.__overwriteGuardHooked = true;
+      }
+
+      // 5) 화면 복귀(집 PC 켜둔 탭 클릭 등) 시 자동으로 최신 클라우드 백업 있는지 먼저 체크
+      async function checkRemoteUpdatesOnWake() {
+        const now = Date.now();
+        if (now - lastWakeCheckAt < 25000) return;
+        lastWakeCheckAt = now;
+
+        const token = getAccessToken();
+        if (!token || isPullingFromCloud) return;
+
+        const remoteMeta = await getPrimaryDriveBackupMeta();
+        if (!remoteMeta?.modifiedTime) {
+          bootSyncCheckFinished = true;
+          return;
+        }
+        const remoteMs = Date.parse(remoteMeta.modifiedTime) || 0;
+        const savedMs = getSavedRemoteMtime();
+
+        if (savedMs > 0 && remoteMs > savedMs + 5000) {
+          await pullLatestFromDriveSafely(remoteMs);
+        } else if (savedMs === 0 && !bootSyncCheckFinished) {
+          await pullLatestFromDriveSafely(remoteMs);
+        } else {
+          bootSyncCheckFinished = true;
+        }
+      }
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') setTimeout(checkRemoteUpdatesOnWake, 350);
+      });
+      window.addEventListener('focus', () => setTimeout(checkRemoteUpdatesOnWake, 350));
+
+      // ==================== 6. 구글 드라이브 이전 버전(Revisions) 긴급 복구 도구 ====================
+      function extractStateFromBackupJson(parsed) {
+        if (!parsed || typeof parsed !== 'object') return null;
+        if (parsed.state && typeof parsed.state === 'object' && (parsed.state.daily || parsed.state.budget || parsed.state.events)) {
+          return parsed.state;
+        }
+        if (parsed.data && typeof parsed.data === 'object' && (parsed.data.daily || parsed.data.budget || parsed.data.events)) {
+          return parsed.data;
+        }
+        if (parsed.daily || parsed.budget || parsed.events) {
+          return parsed;
+        }
+        return null;
+      }
+
+      window.openDriveRevisionRecoveryModal = async function () {
+        const token = getAccessToken();
+        if (!token) {
+          if (typeof showToast === 'function') showToast('먼저 구글 계정 로그인(연결) 상태인지 확인해 주세요!');
+          return;
+        }
+
+        let modal = document.getElementById('drive-revision-recovery-modal');
+        if (!modal) {
+          modal = document.createElement('div');
+          modal.id = 'drive-revision-recovery-modal';
+          modal.className = 'fixed inset-0 z-[99995] bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4 select-text';
+          modal.onclick = (e) => { if (e.target === modal) modal.classList.add('hidden'); };
+          document.body.appendChild(modal);
+        }
+
+        modal.classList.remove('hidden');
+        modal.innerHTML = `
+          <div class="os-window w-full max-w-lg rounded-2xl p-5 sm:p-6 max-h-[88dvh] flex flex-col gap-3.5" onclick="event.stopPropagation()">
+            <div class="flex items-center justify-between pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
+              <div>
+                <h3 class="text-base sm:text-lg font-bold">🕒 구글 드라이브 이전 백업 버전 복구</h3>
+                <p class="text-[11px] mt-0.5" style="color: var(--ink-soft);">구글 서버에 남아있는 덮어쓰기 이전 기록(Revisions)과 안전 스냅샷을 조회합니다.</p>
+              </div>
+              <button type="button" onclick="document.getElementById('drive-revision-recovery-modal').classList.add('hidden')"
+                      class="text-sm font-bold px-2 py-1">✕</button>
+            </div>
+            <div id="drive-revision-list-box" class="flex-1 overflow-y-auto space-y-2 py-2 text-xs">
+              <p class="text-center py-8 font-bold" style="color: var(--ink-soft);">🔍 구글 드라이브 서버에서 이전 버전 기록을 불러오는 중...</p>
+            </div>
+          </div>
+        `;
+
+        const listBox = document.getElementById('drive-revision-list-box');
+        try {
+          const allFiles = await fetchDriveBackupFilesMeta();
+          const mainFile = allFiles.find(f => f.name && !f.name.startsWith('cozy_safety_snap_')) || allFiles[0];
+          const snapFiles = allFiles.filter(f => f.name && f.name.startsWith('cozy_safety_snap_'));
+
+          if (!mainFile) {
+            listBox.innerHTML = `<p class="text-center py-8" style="color: var(--ink-soft);">드라이브에 저장된 백업 파일을 찾지 못했습니다.</p>`;
+            return;
+          }
+
+          // 메인 백업 파일의 Google Drive Revisions 조회
+          const revRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${mainFile.id}/revisions?pageSize=30&fields=revisions(id,modifiedTime,size)`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          const revData = revRes.ok ? await revRes.json() : { revisions: [] };
+          const revisions = Array.isArray(revData?.revisions) ? [...revData.revisions].reverse() : [];
+
+          const itemsHTML = [];
+
+          revisions.forEach((rev, idx) => {
+            const kb = rev.size ? `${(Number(rev.size) / 1024).toFixed(1)} KB` : '';
+            const isLatest = idx === 0;
+            itemsHTML.push(`
+              <div class="p-3.5 rounded-xl cozy-sub-card flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="flex items-center gap-1.5">
+                    <span class="px-2 py-0.5 rounded text-[10px] font-bold ${isLatest ? 'bg-amber-100 text-amber-800' : 'accent-btn'}">
+                      ${isLatest ? '현재 마지막 버전' : `이전 버전 #${revisions.length - idx}`}
+                    </span>
+                    ${kb ? `<span class="text-[11px] tabular-nums" style="color: var(--ink-soft);">${kb}</span>` : ''}
+                  </div>
+                  <p class="font-bold mt-1 tabular-nums">${esc(formatKstTime(rev.modifiedTime))}</p>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <button type="button" onclick="downloadOrRestoreDriveVersion('${esc(mainFile.id)}', '${esc(rev.id)}', 'download')"
+                          class="px-2.5 py-1.5 rounded-xl cozy-btn text-[11px] font-bold">💾 파일로 받기</button>
+                  <button type="button" onclick="downloadOrRestoreDriveVersion('${esc(mainFile.id)}', '${esc(rev.id)}', 'restore')"
+                          class="px-3 py-1.5 rounded-xl cozy-btn accent-btn text-[11px] font-bold">↩ 이 시점으로 복구</button>
+                </div>
+              </div>
+            `);
+          });
+
+          snapFiles.forEach((sf) => {
+            const kb = sf.size ? `${(Number(sf.size) / 1024).toFixed(1)} KB` : '';
+            itemsHTML.push(`
+              <div class="p-3.5 rounded-xl cozy-sub-card flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="flex items-center gap-1.5">
+                    <span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">🛡️ 자동 안전 스냅샷</span>
+                    ${kb ? `<span class="text-[11px] tabular-nums" style="color: var(--ink-soft);">${kb}</span>` : ''}
+                  </div>
+                  <p class="font-bold mt-1 tabular-nums">${esc(formatKstTime(sf.modifiedTime))}</p>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <button type="button" onclick="downloadOrRestoreDriveVersion('${esc(sf.id)}', '', 'download')"
+                          class="px-2.5 py-1.5 rounded-xl cozy-btn text-[11px] font-bold">💾 파일로 받기</button>
+                  <button type="button" onclick="downloadOrRestoreDriveVersion('${esc(sf.id)}', '', 'restore')"
+                          class="px-3 py-1.5 rounded-xl cozy-btn accent-btn text-[11px] font-bold">↩ 이 시점으로 복구</button>
+                </div>
+              </div>
+            `);
+          });
+
+          listBox.innerHTML = itemsHTML.length > 0
+            ? itemsHTML.join('')
+            : `<p class="text-center py-8" style="color: var(--ink-soft);">조회 가능한 이전 버전 기록이 없습니다. 스마트폰을 비행기 모드로 열어 백업 파일(.json)을 추출해 주세요!</p>`;
+        } catch (e) {
+          listBox.innerHTML = `<p class="text-center py-8 text-rose-500 font-bold">버전 조회 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.</p>`;
+        }
+      };
+
+      window.downloadOrRestoreDriveVersion = async function (fileId, revId, action) {
+        const token = getAccessToken();
+        if (!token) return;
+
+        try {
+          const endpoint = revId
+            ? `https://www.googleapis.com/drive/v3/files/${fileId}/revisions/${revId}?alt=media`
+            : `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+
+          const res = await fetch(endpoint, {
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          if (!res.ok) {
+            if (typeof showToast === 'function') showToast('해당 버전을 내려받지 못했습니다.');
+            return;
+          }
+          const rawText = await res.text();
+          const parsed = JSON.parse(rawText);
+          const restoredState = extractStateFromBackupJson(parsed);
+
+          if (action === 'download' || !restoredState) {
+            const blob = new Blob([JSON.stringify(restoredState || parsed, null, 2)], { type: 'application/json' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = `diary-drive-recovery-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.json`;
+            a.click();
+            if (typeof showToast === 'function') showToast('💾 선택한 버전의 백업 파일(.json)을 다운로드했습니다!');
+            return;
+          }
+
+          if (!window.confirm('선택한 시점의 백업 데이터로 지금 바로 복원할까요?')) return;
+
+          window.__skipTrashCapture = true;
+          try {
+            Object.keys(state).forEach(k => { delete state[k]; });
+            Object.assign(state, restoredState);
+            if (typeof saveState === 'function') saveState();
+          } finally {
+            window.__skipTrashCapture = false;
+          }
+
+          document.getElementById('drive-revision-recovery-modal')?.classList.add('hidden');
+
+          // 전체 화면 새로고침 및 클라우드 반영
+          ['renderDiary', 'renderBudget', 'renderStudy', 'renderCulture', 'renderHealth',
+           'renderGourmet', 'renderTravel', 'renderWish', 'renderGoals',
+           'renderDesktopWidgets', 'renderDesktopIcons'].forEach((fn) => {
+            if (typeof window[fn] === 'function') { try { window[fn](); } catch (e) {} }
+          });
+
+          if (typeof origUpload === 'function') {
+            await origUpload(true);
+            const afterMeta = await getPrimaryDriveBackupMeta();
+            if (afterMeta?.modifiedTime) setSavedRemoteMtime(Date.parse(afterMeta.modifiedTime) || Date.now());
+          }
+          if (typeof showToast === 'function') showToast('🎉 선택한 시점의 기록으로 완벽히 복구되었습니다!');
+        } catch (e) {
+          if (typeof showToast === 'function') showToast('복구 처리 중 오류가 발생했습니다.');
+        }
+      };
+
+      // 프로필 모달 및 설정 모달에 [🕒 드라이브 이전 버전 복구] 버튼 주입
+      function injectRecoveryButtons() {
+        // 설정 모달 백업 섹션 옆에 버튼 추가
+        const exportBtn = document.querySelector('#settings-modal button[onclick*="exportFullDiaryBackupFile"]');
+        if (exportBtn && !document.getElementById('open-drive-rev-btn-settings')) {
+          const btn = document.createElement('button');
+          btn.id = 'open-drive-rev-btn-settings';
+          btn.type = 'button';
+          btn.className = 'px-3 py-1.5 rounded-xl cozy-btn accent-btn text-xs font-bold';
+          btn.textContent = '🕒 드라이브 이전 버전 복구';
+          btn.onclick = () => openDriveRevisionRecoveryModal();
+          exportBtn.insertAdjacentElement('afterend', btn);
+        }
+
+        // 프로필(구글 클라우드) 모달 내부에도 버튼 추가
+        const profModal = document.getElementById('profile-account-modal') || document.getElementById('profile-modal');
+        if (profModal && !profModal.querySelector('.drive-rev-trigger-btn')) {
+          const targetBox = profModal.querySelector('.os-window') || profModal.firstElementChild;
+          if (targetBox) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'drive-rev-trigger-btn w-full mt-2 py-2 px-3 rounded-xl cozy-btn text-xs font-bold flex items-center justify-center gap-1.5';
+            btn.innerHTML = '<span>🕒 덮어써진 구글 드라이브 이전 버전 조회 · 복구</span>';
+            btn.onclick = () => openDriveRevisionRecoveryModal();
+            targetBox.appendChild(btn);
+          }
+        }
+      }
+
+      ['openSettingsModal', 'openProfileModal', 'renderProfileModal'].forEach((fnName) => {
+        const orig = window[fnName];
+        if (typeof orig === 'function' && !orig.__revBtnHooked) {
+          window[fnName] = function () {
+            const ret = orig.apply(this, arguments);
+            setTimeout(injectRecoveryButtons, 30);
+            return ret;
+          };
+          window[fnName].__revBtnHooked = true;
+        }
+      });
+
+      setTimeout(() => {
+        injectRecoveryButtons();
+        checkRemoteUpdatesOnWake();
+      }, 900);
+    })();
+
 
   </script>
 </body>
