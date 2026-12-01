@@ -29570,13 +29570,14 @@
       }
     })();
 
-    // ==================== [영구 로그인 패치] Cloudflare Worker 자동 토큰 연장 ====================
-    (function applyPersistentGoogleLoginPatch() {
+    // ==================== [영구 로그인 패치 v2] 새로고침·절전 복귀 시 즉시 자동 복구 ====================
+    (function applyPersistentGoogleLoginPatchV2() {
       const WORKER_URL = 'https://diary-auth.saebomy961104.workers.dev';
       const REFRESH_KEY = 'cozy_google_refresh_token_v1';
 
       let savedCallback = null;
       let autoRefreshTimer = null;
+      let refreshInFlight = null;
 
       function getSavedRefreshToken() {
         try { return localStorage.getItem(REFRESH_KEY) || ''; } catch (e) { return ''; }
@@ -29588,42 +29589,84 @@
         } catch (e) {}
       }
 
-      async function silentRefreshAccessToken() {
+      function isTokenStillFresh() {
+        if (typeof googleCloudRuntime === 'undefined' || !googleCloudRuntime) return false;
+        return Boolean(googleCloudRuntime.accessToken) && Date.now() < (Number(googleCloudRuntime.expiresAt) || 0) - 120000;
+      }
+
+      // 발급받은 새 토큰을 다이어리 런타임과 UI에 즉시 반영 (로그인 버튼 누르기 전 새로고침 상태에서도 작동)
+      function applyFreshAccessTokenToApp(accessToken, expiresInSec, triggerCallback = true) {
+        const sec = Number(expiresInSec) || 3599;
+        if (typeof googleCloudRuntime !== 'undefined' && googleCloudRuntime) {
+          googleCloudRuntime.accessToken = accessToken;
+          googleCloudRuntime.expiresAt = Date.now() + Math.max(60, sec - 60) * 1000;
+          if ('sessionExpired' in googleCloudRuntime) googleCloudRuntime.sessionExpired = false;
+          if ('needsReconnect' in googleCloudRuntime) googleCloudRuntime.needsReconnect = false;
+          if ('lastError' in googleCloudRuntime) googleCloudRuntime.lastError = '';
+          if ('status' in googleCloudRuntime && googleCloudRuntime.status !== 'syncing') {
+            googleCloudRuntime.status = 'connected';
+          }
+        }
+
+        if (triggerCallback && typeof savedCallback === 'function') {
+          try { savedCallback({ access_token: accessToken, expires_in: sec }); } catch (e) {}
+        } else {
+          // 페이지 새로고침 직후 UI 상태 즉시 갱신
+          try { if (typeof renderStartMenu === 'function') renderStartMenu(); } catch (e) {}
+          try { if (typeof updateStartProfileUI === 'function') updateStartProfileUI(); } catch (e) {}
+          try {
+            const modal = document.getElementById('profile-account-modal');
+            if (modal && !modal.classList.contains('hidden') && typeof renderProfileModal === 'function') {
+              renderProfileModal();
+            }
+          } catch (e) {}
+        }
+
+        scheduleNextRefresh(sec);
+      }
+
+      function silentRefreshAccessToken(triggerCallback = false) {
         const rt = getSavedRefreshToken();
-        if (!rt || !savedCallback) return false;
-        try {
-          const res = await fetch(`${WORKER_URL}/refresh`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ refresh_token: rt })
-          });
-          const data = await res.json();
-          if (data && data.access_token) {
-            savedCallback({
-              access_token: data.access_token,
-              expires_in: data.expires_in || 3599
+        if (!rt) return Promise.resolve(false);
+        if (refreshInFlight) return refreshInFlight;
+
+        refreshInFlight = (async () => {
+          try {
+            const res = await fetch(`${WORKER_URL}/refresh`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ refresh_token: rt })
             });
-            scheduleNextRefresh(data.expires_in || 3599);
-            return true;
-          }
-          if (data && data.error === 'invalid_grant') {
-            setSavedRefreshToken('');
-          }
-        } catch (e) {}
-        return false;
+            const data = await res.json();
+            if (data && data.access_token) {
+              if (data.refresh_token) setSavedRefreshToken(data.refresh_token);
+              applyFreshAccessTokenToApp(data.access_token, data.expires_in || 3599, triggerCallback);
+              return true;
+            }
+            if (data && data.error === 'invalid_grant') {
+              setSavedRefreshToken('');
+            }
+          } catch (e) {}
+          return false;
+        })().finally(() => {
+          refreshInFlight = null;
+        });
+
+        return refreshInFlight;
       }
 
       function scheduleNextRefresh(expiresInSec) {
         if (autoRefreshTimer) clearTimeout(autoRefreshTimer);
         const delayMs = Math.max(60000, (Number(expiresInSec) - 300) * 1000);
         autoRefreshTimer = setTimeout(() => {
-          silentRefreshAccessToken();
+          silentRefreshAccessToken(false);
         }, delayMs);
       }
 
+      // 1) 구글 로그인 클라이언트를 영구 코드 방식으로 교체
       function hookGoogleOAuthClient() {
         if (!window.google?.accounts?.oauth2?.initTokenClient) return false;
-        if (window.google.accounts.oauth2.initTokenClient.__persistentHooked) return true;
+        if (window.google.accounts.oauth2.initTokenClient.__persistentHookedV2) return true;
 
         window.google.accounts.oauth2.initTokenClient = function (config) {
           savedCallback = config.callback;
@@ -29632,6 +29675,7 @@
             client_id: config.client_id,
             scope: config.scope,
             ux_mode: 'popup',
+            prompt: getSavedRefreshToken() ? undefined : 'consent',
             callback: async (resp) => {
               if (!resp || !resp.code) return;
               try {
@@ -29642,31 +29686,25 @@
                 });
                 const data = await res.json();
                 if (data && data.access_token) {
-                  if (data.refresh_token) setSavedRefreshToken(data.refresh_token);
-                  if (typeof savedCallback === 'function') {
-                    savedCallback({
-                      access_token: data.access_token,
-                      expires_in: data.expires_in || 3599
-                    });
+                  if (data.refresh_token) {
+                    setSavedRefreshToken(data.refresh_token);
+                    if (typeof showToast === 'function') showToast('☁️ 영구 로그인 연결이 완료되었습니다!');
                   }
-                  scheduleNextRefresh(data.expires_in || 3599);
+                  applyFreshAccessTokenToApp(data.access_token, data.expires_in || 3599, true);
                 } else if (typeof showToast === 'function') {
-                  showToast('구글 영구 로그인 연결에 실패했습니다.');
+                  showToast('구글 인증 응답 오류: ' + (data?.error || '확인 필요'));
                 }
               } catch (e) {
-                if (typeof showToast === 'function') showToast('인증 서버 연결 오류');
+                if (typeof showToast === 'function') showToast('인증 서버(Worker) 연결에 실패했습니다.');
               }
             }
           });
 
-          if (getSavedRefreshToken()) {
-            setTimeout(() => silentRefreshAccessToken(), 300);
-          }
-
           return {
             requestAccessToken: async (opts) => {
-              if (opts?.prompt === '' || opts?.prompt === 'none') {
-                const ok = await silentRefreshAccessToken();
+              // 재연결 또는 자동 연결 요청 시 저장된 영구 키로 팝업 없이 먼저 복구
+              if (getSavedRefreshToken()) {
+                const ok = await silentRefreshAccessToken(true);
                 if (ok) return;
               }
               codeClient.requestCode();
@@ -29674,28 +29712,88 @@
           };
         };
 
-        window.google.accounts.oauth2.initTokenClient.__persistentHooked = true;
+        window.google.accounts.oauth2.initTokenClient.__persistentHookedV2 = true;
         return true;
       }
 
+      // 2) 드라이브 백업/복원 직전에 토큰이 만료됐으면 먼저 자동 연장 후 실행 (세션 만료 방지 핵심)
+      ['syncUploadStateToGoogleDrive', 'syncDownloadStateFromGoogleDrive'].forEach((fnName) => {
+        const origFn = window[fnName];
+        if (typeof origFn === 'function' && !origFn.__persistentSyncWrapped) {
+          window[fnName] = async function () {
+            if (!isTokenStillFresh() && getSavedRefreshToken()) {
+              await silentRefreshAccessToken(false);
+            }
+            return origFn.apply(this, arguments);
+          };
+          window[fnName].__persistentSyncWrapped = true;
+        }
+      });
+
+      // 3) 구글 드라이브 API 호출 시 혹시 401(토큰 만료)이 뜨면 즉시 재발급 후 자동 재시도
+      if (!window.fetch.__persistentDriveWrapped) {
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async function (input, init) {
+          const urlStr = typeof input === 'string' ? input : (input?.url || '');
+          const isDriveApi = urlStr.includes('googleapis.com/drive') || urlStr.includes('googleapis.com/upload/drive');
+
+          if (isDriveApi && !isTokenStillFresh() && getSavedRefreshToken()) {
+            await silentRefreshAccessToken(false);
+            if (init?.headers && googleCloudRuntime?.accessToken) {
+              if (init.headers instanceof Headers) {
+                init.headers.set('Authorization', `Bearer ${googleCloudRuntime.accessToken}`);
+              } else if (typeof init.headers === 'object') {
+                init.headers.Authorization = `Bearer ${googleCloudRuntime.accessToken}`;
+              }
+            }
+          }
+
+          let res = await origFetch(input, init);
+          if (isDriveApi && res.status === 401 && getSavedRefreshToken()) {
+            const refreshed = await silentRefreshAccessToken(false);
+            if (refreshed && googleCloudRuntime?.accessToken) {
+              const retryInit = { ...(init || {}) };
+              retryInit.headers = { ...(init?.headers || {}), Authorization: `Bearer ${googleCloudRuntime.accessToken}` };
+              res = await origFetch(input, retryInit);
+            }
+          }
+          return res;
+        };
+        window.fetch.__persistentDriveWrapped = true;
+      }
+
+      // 4) 명시적으로 [로그아웃] 버튼을 눌렀을 때만 영구 키 삭제
       const origLogout = window.logoutGoogleAccount;
-      if (typeof origLogout === 'function' && !origLogout.__persistentHooked) {
+      if (typeof origLogout === 'function' && !origLogout.__persistentHookedV2) {
         window.logoutGoogleAccount = function () {
           setSavedRefreshToken('');
           if (autoRefreshTimer) clearTimeout(autoRefreshTimer);
           return origLogout.apply(this, arguments);
         };
-        window.logoutGoogleAccount.__persistentHooked = true;
+        window.logoutGoogleAccount.__persistentHookedV2 = true;
       }
 
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible' && getSavedRefreshToken()) {
-          const exp = typeof googleCloudRuntime !== 'undefined' ? (googleCloudRuntime.expiresAt || 0) : 0;
-          if (Date.now() > exp - 120000) {
-            silentRefreshAccessToken();
+      // 5) 앱을 처음 열거나 새로고침했을 때 즉시 팝업 없이 로그인 복구!
+      async function bootAutoRestore() {
+        if (typeof ensureGoogleTokenClient === 'function') {
+          try { ensureGoogleTokenClient(); } catch (e) {}
+        }
+        if (getSavedRefreshToken() && !isTokenStillFresh()) {
+          const ok = await silentRefreshAccessToken(true);
+          if (ok && typeof syncDownloadStateFromGoogleDrive === 'function') {
+            try { syncDownloadStateFromGoogleDrive(); } catch (e) {}
           }
         }
-      });
+      }
+
+      // 화면 복귀·포커스 시마다 만료 임박 여부 체크 후 선제 연장
+      const checkOnWake = () => {
+        if (document.visibilityState === 'visible' && getSavedRefreshToken() && !isTokenStillFresh()) {
+          silentRefreshAccessToken(false);
+        }
+      };
+      document.addEventListener('visibilitychange', checkOnWake);
+      window.addEventListener('focus', checkOnWake);
 
       if (!hookGoogleOAuthClient()) {
         const timer = setInterval(() => {
@@ -29703,8 +29801,13 @@
         }, 150);
         setTimeout(() => clearInterval(timer), 15000);
       }
-    })();
 
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => setTimeout(bootAutoRestore, 250));
+      } else {
+        setTimeout(bootAutoRestore, 250);
+      }
+    })();
 
   </script>
 </body>
