@@ -32529,7 +32529,7 @@
       else bootTrashBinPatch();
     })();
 
-    // ==================== [다이어리 패치 v3] 먼슬리 기간 일정 설정 · 시간 일정 반투명/시간표기 복구 ====================
+    // ==================== [다이어리 패치 v4] 먼슬리 기간 일정 · 시간 일정 좌측 컬러바 & 미니 사각 시간 배지 ====================
     (function applyMonthlyMultiDayEventsPatch() {
       let pendingNewEventRange = null;
       let isRenderingMultiDayDOM = false;
@@ -32627,13 +32627,6 @@
         return hexToRgba(baseColor, 0.42);
       }
 
-      function formatEventLabelText(ev) {
-        const title = ev?.title || '일정';
-        const timeStr = extractEventTimeText(ev);
-        if (!timeStr) return title;
-        return `${timeStr} ${title}`;
-      }
-
       // 특정 날짜(dateKey)에 해당 일정이 포함되는지 판별 (당일 / 기간 / 매년반복 모두 지원)
       function doesEventCoverDate(ev, dateKey) {
         if (!ev || !ev.date || !dateKey) return false;
@@ -32660,7 +32653,7 @@
         return false;
       }
 
-      // 1) 전용 CSS 주입 (단일 연속 막대 & 중앙 일정명 잘림 완벽 방지)
+      // 1) 전용 CSS 주입 (시간 일정 좌측 컬러 바 + 미니 사각 시간 배지 & 기간 일정 중앙 라벨)
       function injectMultiDayStyles() {
         let st = document.getElementById('multiday-event-patch-styles');
         if (!st) {
@@ -32682,7 +32675,42 @@
             background: transparent !important;
           }
           #desktop-root .md-timed-single-bar {
+            display: flex !important;
+            align-items: center !important;
+            gap: 3px !important;
+            padding-left: 3px !important;
+            padding-right: 4px !important;
+            border-left-width: 3px !important;
+            border-left-style: solid !important;
+            box-sizing: border-box !important;
+            overflow: hidden !important;
             backdrop-filter: blur(1px);
+          }
+          #desktop-root .md-timed-badge {
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            flex-shrink: 0 !important;
+            font-size: 7.5px !important;
+            line-height: 1.15 !important;
+            font-weight: 700 !important;
+            letter-spacing: -0.04em !important;
+            padding: 1px 3px !important;
+            border-radius: 3px !important;
+            color: #2E231D !important;
+            font-variant-numeric: tabular-nums !important;
+          }
+          #desktop-root .minical-event-bar.md-timed-single-bar .md-timed-badge {
+            font-size: 6.5px !important;
+            padding: 0.5px 2px !important;
+            border-radius: 2px !important;
+          }
+          #desktop-root .md-timed-title {
+            min-width: 0 !important;
+            flex: 1 1 auto !important;
+            overflow: hidden !important;
+            text-overflow: ellipsis !important;
+            white-space: nowrap !important;
           }
           #desktop-root .md-span-full-bar {
             position: relative !important;
@@ -33070,9 +33098,30 @@
 
               if (!seg.isMulti) {
                 const singleBar = document.createElement('div');
-                singleBar.className = `monthly-event-bar ${barClass}${seg.hasTime ? ' md-timed-single-bar' : ''}`;
-                singleBar.style.backgroundColor = getTimedBarBackground(seg.ev, seg.color);
-                singleBar.textContent = formatEventLabelText(seg.ev);
+                const timeStr = extractEventTimeText(seg.ev);
+
+                if (timeStr) {
+                  singleBar.className = `monthly-event-bar ${barClass} md-timed-single-bar`;
+                  singleBar.style.backgroundColor = getTimedBarBackground(seg.ev, seg.color);
+                  singleBar.style.borderLeftColor = seg.color;
+
+                  const timeBadge = document.createElement('span');
+                  timeBadge.className = 'md-timed-badge';
+                  timeBadge.style.backgroundColor = seg.color;
+                  timeBadge.textContent = timeStr;
+
+                  const titleSpan = document.createElement('span');
+                  titleSpan.className = 'md-timed-title';
+                  titleSpan.textContent = seg.ev?.title || '일정';
+
+                  singleBar.appendChild(timeBadge);
+                  singleBar.appendChild(titleSpan);
+                } else {
+                  singleBar.className = `monthly-event-bar ${barClass}`;
+                  singleBar.style.backgroundColor = seg.color;
+                  singleBar.textContent = seg.ev?.title || '일정';
+                }
+
                 hostContainer.appendChild(singleBar);
               } else if (col === seg.startCol) {
                 const extraPx = (seg.spanCols - 1) * stepBorderPx;
@@ -33247,6 +33296,7 @@
       if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootMultiDayPatch);
       else bootMultiDayPatch();
     })();
+
     // ==================== [하이브리드 실시간 동기화 패치 v2.8] 시작메뉴 프로필바 · 테마색상 · 사진압축 완벽 동기화 ====================
     (function applyFirebaseRealtimeHybridSyncPatch() {
       const FIREBASE_CONFIG = {
