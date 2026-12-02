@@ -3206,7 +3206,7 @@
           </div>
           <div class="sm:col-span-2">
             <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">여행 제목</label>
-            <input id="ttrip-title-input" type="text" placeholder="예: 겨울 삿포로 눈꽃 여행, 제주 동쪽 힐링 3박 4일"
+            <input id="ttrip-title-input" type="text" placeholder=""
                    class="w-full px-3 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold" />
           </div>
         </div>
@@ -3220,7 +3220,7 @@
           <div class="grid grid-cols-1 sm:grid-cols-[90px_1fr_auto] gap-2">
             <input id="ttrip-code-input" type="text" maxlength="6" placeholder="공항코드 (CTS/CJU)"
                    class="px-2.5 py-1.5 rounded-lg theme-input text-xs font-bold uppercase text-center" title="보딩패스에 표시될 3자리 코드 (예: NRT, KIX, CJU)" />
-            <input id="ttrip-dest-input" type="text" placeholder="도시·지역명 (예: 일본 삿포로, 제주도, 파리)"
+            <input id="ttrip-dest-input" type="text" placeholder="도시·지역명"
                    onkeydown="if(event.key==='Enter'){event.preventDefault(); searchTravelModalDest();}"
                    class="px-2.5 py-1.5 rounded-lg theme-input text-xs font-bold" />
             <button type="button" onclick="searchTravelModalDest()" class="px-3 py-1.5 rounded-lg cozy-btn accent-btn text-xs font-bold shrink-0">
@@ -3243,7 +3243,7 @@
           <div>
             <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">진행 상태</label>
             <select id="ttrip-status-input" class="w-full px-2.5 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold">
-              <option value="planned">설레는 준비중 ✈️</option>
+              <option value="planned">준비중 ✈️</option>
               <option value="ongoing">여행 중 🌴</option>
               <option value="completed">다녀온 추억 🛂</option>
             </select>
@@ -3254,7 +3254,7 @@
           <div>
             <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">동행 (1/N 인원)</label>
             <div class="flex gap-1">
-              <input id="ttrip-companion-input" type="text" placeholder="친구 2명"
+              <input id="ttrip-companion-input" type="text" placeholder=""
                      class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs" />
               <input id="ttrip-split-input" type="number" min="1" max="30" value="1" title="정산 인원수"
                      class="w-14 px-2 py-1.5 rounded-xl theme-input text-xs font-bold text-center tabular-nums" />
@@ -3262,7 +3262,7 @@
           </div>
           <div>
             <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">총 예산 (원)</label>
-            <input id="ttrip-budget-input" type="number" min="0" step="10000" placeholder="1200000"
+            <input id="ttrip-budget-input" type="number" min="0" step="10000" placeholder=""
                    class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs sm:text-sm font-bold tabular-nums" />
           </div>
           <div>
@@ -3288,7 +3288,7 @@
         <div class="flex gap-2 items-center">
           <div class="flex-1">
             <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">여행 테마 메모 · 다짐 (선택)</label>
-            <input id="ttrip-memo-input" type="text" placeholder="예: 온천 료칸 힐링 & 스프카레 도장깨기!"
+            <input id="ttrip-memo-input" type="text" placeholder=""
                    class="w-full px-3 py-1.5 rounded-xl theme-input text-xs sm:text-sm" />
           </div>
           <div>
@@ -3307,7 +3307,7 @@
             </div>
             <div class="min-w-0">
               <p class="text-xs font-bold">여행 대표 사진 · 추억 스냅 (선택)</p>
-              <p class="text-[11px] truncate" style="color: var(--ink-soft);">보딩패스 티켓 카드에 예쁘게 자동 압축되어 표시됩니다.</p>
+              <p class="text-[11px] truncate" style="color: var(--ink-soft);">보딩패스 티켓 카드에 표시됩니다.</p>
             </div>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
@@ -6199,7 +6199,7 @@
           <div onmousedown="startDesktopItemDrag(event, 'widget', 'todo')"
                class="px-3.5 py-2 flex items-center justify-between shrink-0 md:cursor-move"
                style="border-bottom: 1px solid var(--line-subtle);">
-            <span class="text-[11px] font-semibold" style="color: var(--ink-mid);">QUICK TO-DO (${done}/${todos.length})</span>
+            <span class="text-[11px] font-semibold" style="color: var(--ink-mid);">TO-DO (${done}/${todos.length})</span>
             <div class="flex items-center gap-1">
               ${buildMobileReorderBtnsHTML('todo')}
               ${buildWidgetResetSizeBtnHTML('todo', sz.hasCustom)}
@@ -6319,7 +6319,7 @@
           <div onmousedown="startDesktopItemDrag(event, 'widget', 'dday')"
                class="px-3.5 py-2 flex items-center justify-between shrink-0 md:cursor-move"
                style="border-bottom: 1px solid var(--line-subtle);">
-            <span class="text-[11px] font-semibold" style="color: var(--ink-mid);">D-DAY COUNTER</span>
+            <span class="text-[11px] font-semibold" style="color: var(--ink-mid);">D-DAY</span>
             <div class="flex items-center gap-1">
               ${buildMobileReorderBtnsHTML('dday')}
               <button type="button" onclick="openDdayModal()" class="text-[10px] font-semibold underline" style="color: var(--accent);">관리</button>
@@ -13558,7 +13558,7 @@
         <div class="max-w-[1440px] mx-auto grid grid-cols-1 xl:grid-cols-[1fr_320px] gap-5 items-start">
           <div class="space-y-2.5">
             <div class="flex flex-wrap items-center justify-between gap-2 px-1">
-              <p class="text-xs" style="color: var(--ink-soft);">빈 칸을 클릭하면 수업을 추가할 수 있고, 학교를 다니지 않는다면 상단 [⚙️ 버전·기능 설정]에서 시간표 탭을 끌 수 있어요.</p>
+              <p class="text-xs" style="color: var(--ink-soft);"></p>
               <span class="text-xs font-bold" style="color: var(--ink-mid);">총 ${st.timetable.length}개 수업 블록</span>
             </div>
             <div class="cozy-card rounded-2xl overflow-x-auto">
@@ -16166,7 +16166,7 @@
               </div>
               <div class="lg:col-span-2">
                 <label class="block text-[11px] font-bold mb-1" style="color: var(--ink-soft);">제목 · 테마명</label>
-                <input id="cwish-title-input" type="text" placeholder="예: 성수 팝업 방문, 콘서트 선예매, 신작 게임"
+                <input id="cwish-title-input" type="text" placeholder="예: 팝업 방문, 콘서트 예매, 신작 게임"
                        onkeydown="if(event.key==='Enter') addCultureWish()"
                        class="w-full px-3 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold" />
               </div>
@@ -24481,8 +24481,8 @@
         <!-- 1. 프로필 사진 · 컴퓨터 이름 · 아래 한줄 커스텀 -->
         <div class="cozy-card rounded-2xl p-4 sm:p-5 space-y-3.5">
           <div class="flex items-center justify-between">
-            <h3 class="text-xs sm:text-sm font-semibold">🖥️ 내 컴퓨터 프로필 꾸미기</h3>
-            <span class="text-[11px]" style="color: var(--ink-soft);">시작 메뉴 상단에 바로 표시돼요</span>
+            <h3 class="text-xs sm:text-sm font-semibold">내 컴퓨터 프로필 설정</h3>
+            <span class="text-[11px]" style="color: var(--ink-soft);">시작 메뉴 상단에 표시돼요</span>
           </div>
 
           <div class="flex items-center gap-3.5">
@@ -24493,7 +24493,7 @@
             </div>
             <div class="flex flex-wrap gap-1.5">
               <label class="px-3 py-1.5 rounded-xl cozy-btn accent-btn text-xs font-semibold cursor-pointer">
-                📷 사진 올리기
+                사진 올리기
                 <input type="file" accept="image/*" onchange="handleProfileAvatarUpload(this.files)" class="hidden" />
               </label>
               ${p.googlePicture ? `
@@ -27163,7 +27163,7 @@
         notice.className = 'p-2.5 rounded-xl cozy-sub-card text-[11px] leading-relaxed';
         notice.style.color = 'var(--ink-mid)';
         notice.innerHTML =
-          '📱 <b>앱 아이콘 반영 안내:</b> 프로필 사진을 바꾼 뒤에는 기존 홈 화면·앱 아이콘을 삭제하고, 브라우저에서 다시 <b>[홈 화면에 추가]</b> 또는 <b>[앱 설치]</b>를 눌러야 새 아이콘으로 표시됩니다.';
+          '<b>앱 아이콘 반영 안내:</b> 프로필 사진 변경 후 기존 홈 화면·앱 아이콘을 삭제하고, 브라우저에서 다시 <b>[홈 화면에 추가]</b> 또는 <b>[앱 설치]</b>를 눌러야 새 아이콘으로 표시됩니다.';
 
         profileCard.appendChild(notice);
       }
@@ -33198,7 +33198,7 @@
       else bootMultiDayPatch();
     })();
 
-    // ==================== [하이브리드 실시간 동기화 패치 v2] 프로필 모달 통합 + Firebase 실시간 DB + 드라이브 사진 압축 ====================
+    // ==================== [하이브리드 실시간 동기화 패치 v2.1] 프로필 모달 통합 + 초기수신 안전잠금 + 드라이브 사진 압축 ====================
     (function applyFirebaseRealtimeHybridSyncPatch() {
       // ✅ 본인의 Firebase 설정값이 입력되어 있습니다.
       const FIREBASE_CONFIG = {
@@ -33224,10 +33224,11 @@
       let currentFbUser = null;
       let unsubModules = null;
       let isApplyingRemote = false;
+      let initialSyncReady = false;  // 서버 최초 수신 완료 전까지 업로드 원천 차단
       let userInteracted = false;
       let pushTimer = null;
       let photoCacheDbPromise = null;
-      let currentSyncMode = 'off'; // 'off' | 'connecting' | 'live' | 'saving' | 'error'
+      let currentSyncMode = 'off';   // 'off' | 'connecting' | 'live' | 'saving' | 'error'
       let lastSyncTimeText = '';
 
       // 모듈별 마지막 동기화 해시 (변경된 모듈만 핀포인트 업로드 → 서버비 최소화!)
@@ -33582,6 +33583,7 @@
       // ---------------- 6. Firebase 실시간 구독 & 변경분 핀포인트 업로드 ----------------
       async function pushChangedModulesToFirestore(forceAll = false) {
         if (!fbDb || !currentFbUser || isApplyingRemote) return;
+        if (!forceAll && !initialSyncReady) return; // 최초 수신 완료 전 업로드 차단
 
         const offloaded = await offloadBase64ImagesInState(state);
         if (offloaded && typeof origSaveState === 'function') {
@@ -33626,12 +33628,16 @@
 
       window.forceSyncRealtimeNow = async function () {
         if (!currentFbUser) return;
+        if (!initialSyncReady) {
+          if (typeof showToast === 'function') showToast('서버에서 최신 데이터를 불러오는 중입니다. 잠시만 기다려 주세요');
+          return;
+        }
         await pushChangedModulesToFirestore(true);
-        if (typeof showToast === 'function') showToast('⚡ 모든 기록이 최신 상태로 동기화되었습니다!');
+        if (typeof showToast === 'function') showToast('모든 기록이 최신 상태로 동기화되었습니다');
       };
 
       function scheduleRealtimePush() {
-        if (!currentFbUser || isApplyingRemote || !userInteracted) return;
+        if (!currentFbUser || isApplyingRemote || !userInteracted || !initialSyncReady) return;
         if (pushTimer) clearTimeout(pushTimer);
         pushTimer = setTimeout(() => {
           pushChangedModulesToFirestore(false);
@@ -33640,6 +33646,7 @@
 
       function startFirestoreRealtimeSubscription(user) {
         if (unsubModules) { unsubModules(); unsubModules = null; }
+        initialSyncReady = false;
         if (!fbDb || !user) return;
 
         setSyncModeUI('connecting');
@@ -33649,8 +33656,9 @@
         unsubModules = colRef.onSnapshot((snapshot) => {
           if (isFirstSnapshot && snapshot.empty) {
             isFirstSnapshot = false;
+            initialSyncReady = true;
             pushChangedModulesToFirestore(true).then(() => {
-              if (typeof showToast === 'function') showToast('⚡ 실시간 자동 동기화가 시작되었습니다!');
+              if (typeof showToast === 'function') showToast('실시간 동기화가 시작되었습니다');
             });
             return;
           }
@@ -33675,6 +33683,7 @@
           });
 
           isFirstSnapshot = false;
+          initialSyncReady = true; // 서버 최신본 수신 완료 → 이제부터 수정 시 안전 업로드 허용
           lastSyncTimeText = formatNowTime();
           setSyncModeUI('live');
 
@@ -33697,7 +33706,7 @@
       // ---------------- 7. 통합 구글 로그인 / 로그아웃 ----------------
       window.signInFirebaseRealtimeGoogle = async function () {
         if (!fbAuth) {
-          if (typeof showToast === 'function') showToast('실시간 동기화 준비 중입니다. 잠시 후 다시 눌러주세요.');
+          if (typeof showToast === 'function') showToast('동기화 준비 중입니다. 잠시 후 다시 눌러주세요.');
           return;
         }
         try {
@@ -33707,7 +33716,7 @@
           if (res?.credential?.accessToken) {
             saveDriveToken(res.credential.accessToken, 3500);
           }
-          if (typeof showToast === 'function') showToast('⚡ Google 실시간 자동 동기화에 연결되었습니다!');
+          if (typeof showToast === 'function') showToast('Google 동기화에 연결되었습니다');
         } catch (e) {
           if (typeof showToast === 'function') showToast('구글 로그인 실패: ' + (e?.message || '팝업 차단 또는 승인된 도메인을 확인해 주세요.'));
         }
@@ -33717,6 +33726,7 @@
         if (!fbAuth) return;
         if (!window.confirm('Google 계정에서 로그아웃할까요?\n(이 기기의 기록은 그대로 남아있습니다.)')) return;
         if (unsubModules) { unsubModules(); unsubModules = null; }
+        initialSyncReady = false;
         await fbAuth.signOut();
         lastModuleHashes.clear();
 
@@ -33768,10 +33778,9 @@
 
         if (!found) return null;
 
-        // 내부 작은 박스가 잡혔다면 프로필 꾸미기 카드와 같은 레벨의 바깥 카드로 이동
         let target = found;
         while (target && target.parentElement && target.parentElement !== win) {
-          if ((target.parentElement.textContent || '').includes('내 컴퓨터 프로필 꾸미기')) break;
+          if ((target.parentElement.textContent || '').includes('내 컴퓨터 프로필 설정')) break;
           target = target.parentElement;
         }
         target.dataset.fbUnifiedAuthCard = '1';
@@ -33779,16 +33788,14 @@
       }
 
       function renderUnifiedProfileAuthCard() {
-        // 시작 메뉴 상단 중복 카드가 있다면 항상 제거
         document.getElementById('firebase-realtime-sync-card')?.remove();
 
         const modal = document.getElementById('profile-account-modal');
         if (!modal) return;
 
-        // 모달 상단 부제도 실시간 동기화에 맞게 자연스럽게 갱신
         Array.from(modal.querySelectorAll('p')).forEach((p) => {
           if ((p.textContent || '').includes('구글 드라이브 자동 백업')) {
-            p.textContent = '실시간 자동 동기화 · 내 컴퓨터 프로필 꾸미기';
+            p.textContent = '로그인 · 내 컴퓨터 프로필 설정';
           }
         });
 
@@ -33812,13 +33819,13 @@
                 <div class="min-w-0 flex-1">
                   <p class="text-sm font-bold">Google 계정으로 실시간 동기화</p>
                   <p class="text-[11px] mt-0.5" style="color: var(--ink-soft);">
-                    한 번 로그인하면 폰 · 회사 · 집 PC에서 0.3초 만에 자동 반영돼요.
+                    한 번 로그인하면 폰 ·  PC에서 자동 반영돼요.
                   </p>
                 </div>
               </div>
               <button type="button" onclick="signInFirebaseRealtimeGoogle()"
                       class="w-full py-2.5 px-4 rounded-xl cozy-btn accent-btn text-xs sm:text-sm font-bold flex items-center justify-center gap-2">
-                <span>⚡ Google 로그인하고 실시간 동기화 켜기</span>
+                <span>Google 로그인하고 동기화 켜기</span>
               </button>
             </div>
           `;
@@ -33842,7 +33849,7 @@
                 <div class="min-w-0">
                   <p class="text-sm font-bold truncate">${esc(currentFbUser.email || currentFbUser.displayName || 'Google 계정')}</p>
                   <p class="text-[11px] mt-0.5 tabular-nums" style="color: var(--ink-soft);">
-                    ⚡ ${lastSyncTimeText ? `최근 자동 반영: ${esc(lastSyncTimeText)}` : '모든 기기 실시간 연동 중'}
+                    ${lastSyncTimeText ? `최근 동기화: ${esc(lastSyncTimeText)}` : '모든 기기 연동 중'}
                   </p>
                 </div>
               </div>
@@ -33853,7 +33860,7 @@
             </div>
 
             <div class="p-2.5 rounded-xl cozy-sub-card text-[11px] leading-relaxed" style="color: var(--ink-mid);">
-              ✨ <b>실시간 자동 반영 활성화됨</b> — 별도 백업 버튼 없이 수정 즉시 모든 기기에 반영되며, 사진은 자동 압축 후 개인 구글 드라이브에 안전하게 저장됩니다.
+              <b>동기화 활성화됨</b> — 별도 백업 버튼 없이 사용 기기간 동기화되며, 사진은  개인 구글 드라이브에 저장됩니다.
             </div>
 
             <div class="flex items-center justify-between gap-2 pt-0.5">
@@ -33870,7 +33877,6 @@
         `;
       }
 
-      // 시작 메뉴 상단의 기존 프로필 버튼 상태도 실시간 연동 상태에 맞춰 동기화
       function syncStartProfileButtonStatus() {
         document.getElementById('firebase-realtime-sync-card')?.remove();
         if (typeof googleCloudRuntime !== 'undefined' && googleCloudRuntime && currentFbUser) {
@@ -33915,13 +33921,15 @@
         }
       });
 
-      // Firebase 실시간 연동이 켜져 있을 때는 옛날 통짜 구글 드라이브 덮어쓰기 비활성화
+      // Firebase 실시간 연동이 켜져 있을 때는 옛날 구글 드라이브 덮어쓰기 비활성화
       ['syncUploadStateToGoogleDrive', 'syncDownloadStateFromGoogleDrive'].forEach((fnName) => {
         const orig = window[fnName];
         if (typeof orig === 'function' && !orig.__fbBypassHooked) {
           window[fnName] = async function () {
             if (currentFbUser) {
-              if (fnName === 'syncUploadStateToGoogleDrive') await pushChangedModulesToFirestore(false);
+              if (fnName === 'syncUploadStateToGoogleDrive' && initialSyncReady) {
+                await pushChangedModulesToFirestore(false);
+              }
               return;
             }
             return orig.apply(this, arguments);
@@ -33957,6 +33965,7 @@
               startFirestoreRealtimeSubscription(currentFbUser);
             } else {
               if (unsubModules) { unsubModules(); unsubModules = null; }
+              initialSyncReady = false;
               setSyncModeUI('off');
             }
           });
@@ -33968,7 +33977,6 @@
       if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootFirebaseHybridSync);
       else bootFirebaseHybridSync();
     })();
-
   </script>
 </body>
 </html>
