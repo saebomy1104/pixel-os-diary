@@ -35871,7 +35871,7 @@
       }
     })();
 
-    // ==================== [달력 패치] 대한민국 매년 공휴일 자동 표시 & 설정에서 날짜 색상 변경 ====================
+    // ==================== [달력 패치 v2] 대한민국 매년 공휴일 자동 표시 & 색상 · 이름 크기 · 배경 박스 설정 ====================
     (function applyKoreanHolidayAutoCalendarPatch() {
       const CACHE_PREFIX = 'cozy_kr_holidays_v1_';
       const COLOR_PRESETS = [
@@ -35937,20 +35937,38 @@
         return fallback;
       }
 
+      function hexToRgba(hex, alpha) {
+        const clean = normalizeHex(hex, '#E11D48').replace('#', '');
+        const r = parseInt(clean.slice(0, 2), 16);
+        const g = parseInt(clean.slice(2, 4), 16);
+        const b = parseInt(clean.slice(4, 6), 16);
+        return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+      }
+
+      function clampNameSize(val) {
+        const n = Number(val);
+        if (!Number.isFinite(n)) return 9;
+        return Math.min(13, Math.max(7, Math.round(n * 2) / 2));
+      }
+
       function ensureHolidayConfig() {
         if (typeof state === 'undefined' || !state) {
-          return { enabled: true, showName: true, color: '#E11D48' };
+          return { enabled: true, showName: true, color: '#E11D48', nameSize: 9, showBadgeBox: true };
         }
         if (!state.holidayConfig || typeof state.holidayConfig !== 'object') {
           state.holidayConfig = {
             enabled: true,
             showName: true,
-            color: '#E11D48'
+            color: '#E11D48',
+            nameSize: 9,
+            showBadgeBox: true
           };
         }
         if (typeof state.holidayConfig.enabled !== 'boolean') state.holidayConfig.enabled = true;
         if (typeof state.holidayConfig.showName !== 'boolean') state.holidayConfig.showName = true;
+        if (typeof state.holidayConfig.showBadgeBox !== 'boolean') state.holidayConfig.showBadgeBox = true;
         state.holidayConfig.color = normalizeHex(state.holidayConfig.color, '#E11D48');
+        state.holidayConfig.nameSize = clampNameSize(state.holidayConfig.nameSize);
         return state.holidayConfig;
       }
 
@@ -35982,7 +36000,6 @@
           const raw = localStorage.getItem(CACHE_PREFIX + year);
           if (!raw) return null;
           const parsed = JSON.parse(raw);
-          // 30일 이내 캐시만 유효 (임시공휴일 추가 반영)
           if (parsed && parsed.map && (Date.now() - Number(parsed.ts || 0)) < 30 * 86400000) {
             return parsed.map;
           }
@@ -36005,7 +36022,6 @@
         try {
           let loadedMap = null;
 
-          // 1순위: 한국 특일정보 기반 JSON (대체공휴일·임시공휴일 포함, 한국어)
           try {
             const res = await fetch(`https://holidays.hyunbin.page/${yr}.json`);
             if (res.ok) {
@@ -36025,7 +36041,6 @@
             }
           } catch (e) {}
 
-          // 2순위: Nager.Date 공개 API 폴백
           if (!loadedMap) {
             try {
               const res2 = await fetch(`https://date.nager.at/api/v3/PublicHolidays/${yr}/KR`);
@@ -36070,10 +36085,18 @@
         return yearHolidayMap.get(yr)?.[ymd] || '';
       }
 
-      // 1) CSS 변수 및 스타일 주입
+      // 1) CSS 변수 및 스타일 주입 (글자색 · 이름 글자 크기 · 연한 배경 박스 반영)
       function syncHolidayStyles() {
         const cfg = ensureHolidayConfig();
-        document.documentElement.style.setProperty('--kr-holiday-color', cfg.color);
+        const rootStyle = document.documentElement.style;
+        const mobileSize = Math.max(6.5, Number((cfg.nameSize * 0.85).toFixed(1)));
+
+        rootStyle.setProperty('--kr-holiday-color', cfg.color);
+        rootStyle.setProperty('--kr-holiday-name-size', `${cfg.nameSize}px`);
+        rootStyle.setProperty('--kr-holiday-name-size-mobile', `${mobileSize}px`);
+        rootStyle.setProperty('--kr-holiday-badge-bg', cfg.showBadgeBox ? hexToRgba(cfg.color, 0.14) : 'transparent');
+        rootStyle.setProperty('--kr-holiday-badge-pad', cfg.showBadgeBox ? '1px 4px' : '0px');
+        rootStyle.setProperty('--kr-holiday-badge-radius', cfg.showBadgeBox ? '4px' : '0px');
 
         let st = document.getElementById('kr-holiday-patch-styles');
         if (!st) {
@@ -36089,10 +36112,13 @@
           #desktop-root .kr-holiday-name-badge {
             display: inline-block !important;
             max-width: 100% !important;
-            font-size: 9px !important;
-            line-height: 1.15 !important;
+            font-size: var(--kr-holiday-name-size, 9px) !important;
+            line-height: 1.2 !important;
             font-weight: 700 !important;
             color: var(--kr-holiday-color, #E11D48) !important;
+            background-color: var(--kr-holiday-badge-bg, transparent) !important;
+            padding: var(--kr-holiday-badge-pad, 0px) !important;
+            border-radius: var(--kr-holiday-badge-radius, 0px) !important;
             white-space: nowrap !important;
             overflow: hidden !important;
             text-overflow: ellipsis !important;
@@ -36100,11 +36126,13 @@
             pointer-events: none !important;
             margin-left: 3px !important;
             vertical-align: middle !important;
+            box-sizing: border-box !important;
           }
           @media (max-width: 640px) {
             #desktop-root .kr-holiday-name-badge {
-              font-size: 7.5px !important;
+              font-size: var(--kr-holiday-name-size-mobile, 7.5px) !important;
               margin-left: 1.5px !important;
+              padding: ${cfg.showBadgeBox ? '0.5px 2.5px' : '0px'} !important;
             }
           }
         `;
@@ -36125,7 +36153,6 @@
         return '';
       }
 
-      // 셀 내부에서 날짜 숫자('1'~'31')를 표시하는 엘리먼트 탐색
       function findDayNumberElement(cell, dayNumStr) {
         const header = cell.firstElementChild;
         if (!header) return null;
@@ -36146,7 +36173,6 @@
         const cfg = ensureHolidayConfig();
 
         cells.forEach((cell) => {
-          // 기존 공휴일 표시 초기화
           cell.querySelectorAll('.kr-holiday-name-badge').forEach(b => b.remove());
           cell.querySelectorAll('.kr-holiday-num').forEach(n => n.classList.remove('kr-holiday-num'));
           if (cell.dataset.krHolidayTitle) {
@@ -36167,7 +36193,6 @@
           const numEl = findDayNumberElement(cell, dayNumStr);
 
           if (numEl) {
-            // 오늘(today) 진한 배경 원형 배지가 적용된 경우 흰 글자 가독성 유지
             const cls = numEl.className || '';
             const isSolidTodayBadge = /\baccent-pill\b|\btext-white\b/.test(cls);
             if (!isSolidTodayBadge) {
@@ -36207,7 +36232,38 @@
         }
       }
 
-      // 2) 설정 모달(#settings-modal)에 공휴일 ON/OFF & 날짜 색상 선택 카드 주입
+      // 2) 설정 모달(#settings-modal) 옵션 조작 및 실시간 미리보기 갱신
+      function updateHolidayPreviewDOM() {
+        const cfg = ensureHolidayConfig();
+        const sizeLabel = document.getElementById('holiday-name-size-val');
+        if (sizeLabel) sizeLabel.textContent = `${cfg.nameSize}px`;
+
+        const previewWrap = document.getElementById('holiday-style-preview');
+        if (previewWrap) {
+          const badgeStyle = cfg.showBadgeBox
+            ? `background-color:${hexToRgba(cfg.color, 0.14)}; padding:1px 4px; border-radius:4px;`
+            : '';
+          previewWrap.innerHTML = `
+            <span style="color:${esc(cfg.color)}; font-weight:700;">미리보기: 25</span>
+            ${cfg.showName
+              ? `<span style="color:${esc(cfg.color)}; font-size:${cfg.nameSize}px; font-weight:700; ${badgeStyle}">성탄절</span>`
+              : ''}
+          `;
+        }
+      }
+
+      window.onHolidayNameSizeSlide = function (val) {
+        const cfg = ensureHolidayConfig();
+        cfg.nameSize = clampNameSize(val);
+        syncHolidayStyles();
+        updateHolidayPreviewDOM();
+      };
+
+      window.stepHolidayNameSize = function (delta) {
+        const cfg = ensureHolidayConfig();
+        setHolidayConfigOption('nameSize', clampNameSize(cfg.nameSize + delta));
+      };
+
       window.setHolidayConfigOption = function (key, value) {
         const cfg = ensureHolidayConfig();
         if (key === 'color') {
@@ -36216,6 +36272,8 @@
           const hexInp = document.getElementById('holiday-color-hex');
           if (picker && picker.value.toUpperCase() !== cfg.color) picker.value = cfg.color;
           if (hexInp && document.activeElement !== hexInp) hexInp.value = cfg.color;
+        } else if (key === 'nameSize') {
+          cfg.nameSize = clampNameSize(value);
         } else {
           cfg[key] = Boolean(value);
         }
@@ -36236,7 +36294,6 @@
         const modal = document.getElementById('settings-modal');
         if (!modal) return;
 
-        // 설정 모달 내부 스크롤 본문 컨테이너 탐색
         const host =
           document.getElementById('custom-font-upload-box')?.parentElement?.parentElement ||
           document.getElementById('wallpaper-pattern-grid')?.parentElement?.parentElement ||
@@ -36252,6 +36309,10 @@
         }
 
         const cfg = ensureHolidayConfig();
+        const badgePreviewStyle = cfg.showBadgeBox
+          ? `background-color:${hexToRgba(cfg.color, 0.14)}; padding:1px 4px; border-radius:4px;`
+          : '';
+
         box.innerHTML = `
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -36267,7 +36328,7 @@
           </div>
 
           ${cfg.enabled ? `
-            <div class="pt-2.5 space-y-2.5 text-xs" style="border-top: 1px solid var(--line-subtle);">
+            <div class="pt-2.5 space-y-3 text-xs" style="border-top: 1px solid var(--line-subtle);">
               <label class="flex items-center justify-between gap-2 cursor-pointer">
                 <span class="font-bold" style="color: var(--ink-mid);">먼슬리 달력에 공휴일 이름 함께 표시 (예: 삼일절, 어린이날)</span>
                 <input type="checkbox" ${cfg.showName ? 'checked' : ''}
@@ -36275,10 +36336,47 @@
                        class="w-4 h-4 cursor-pointer" style="accent-color: var(--accent);" />
               </label>
 
-              <div class="space-y-2">
-                <div class="flex items-center justify-between">
+              ${cfg.showName ? `
+                <!-- 공휴일 이름 크기 조절 -->
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between">
+                    <span class="font-bold" style="color: var(--ink-mid);">공휴일 이름 글자 크기</span>
+                    <span id="holiday-name-size-val" class="text-[11px] font-bold tabular-nums" style="color: var(--accent);">${cfg.nameSize}px</span>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button type="button" onclick="stepHolidayNameSize(-0.5)"
+                            class="w-7 h-7 rounded-lg cozy-btn text-xs font-bold flex items-center justify-center shrink-0">−</button>
+                    <input type="range" min="7" max="13" step="0.5" value="${cfg.nameSize}"
+                           oninput="onHolidayNameSizeSlide(this.value)"
+                           onchange="setHolidayConfigOption('nameSize', this.value)"
+                           class="flex-1 cursor-pointer" style="accent-color: var(--accent);" />
+                    <button type="button" onclick="stepHolidayNameSize(0.5)"
+                            class="w-7 h-7 rounded-lg cozy-btn text-xs font-bold flex items-center justify-center shrink-0">+</button>
+                  </div>
+                </div>
+
+                <!-- 공휴일 이름 연한 글자색 배경 박스 ON/OFF -->
+                <label class="flex items-center justify-between gap-2 cursor-pointer">
+                  <div>
+                    <span class="font-bold block" style="color: var(--ink-mid);">공휴일 이름 배경에 연한 글자색 박스 표시</span>
+                    <span class="text-[10.5px]" style="color: var(--ink-soft);">선택한 공휴일 글자색의 연한 파스텔 배경 박스를 씌웁니다.</span>
+                  </div>
+                  <input type="checkbox" ${cfg.showBadgeBox ? 'checked' : ''}
+                         onchange="setHolidayConfigOption('showBadgeBox', this.checked)"
+                         class="w-4 h-4 cursor-pointer shrink-0" style="accent-color: var(--accent);" />
+                </label>
+              ` : ''}
+
+              <!-- 공휴일 날짜 · 이름 색상 선택 -->
+              <div class="space-y-2 pt-1" style="border-top: 1px dashed var(--line-subtle);">
+                <div class="flex items-center justify-between gap-2">
                   <span class="font-bold" style="color: var(--ink-mid);">공휴일 날짜 · 이름 색상</span>
-                  <span class="text-[11px] font-bold" style="color: ${esc(cfg.color)};">미리보기: 25 성탄절</span>
+                  <div id="holiday-style-preview" class="inline-flex items-center gap-1 text-[11px]">
+                    <span style="color:${esc(cfg.color)}; font-weight:700;">미리보기: 25</span>
+                    ${cfg.showName
+                      ? `<span style="color:${esc(cfg.color)}; font-size:${cfg.nameSize}px; font-weight:700; ${badgePreviewStyle}">성탄절</span>`
+                      : ''}
+                  </div>
                 </div>
 
                 <div class="flex flex-wrap items-center gap-2">
@@ -36305,7 +36403,7 @@
         `;
       }
 
-      // 3) 기존 달력·설정·테마 렌더링 함수 후킹
+      // 3) 기존 달력·설정 렌더링 함수 후킹
       ['renderDiary', 'renderMonthly', 'renderMiniCalWidget', 'renderDesktopWidgets'].forEach((fnName) => {
         const orig = window[fnName];
         if (typeof orig === 'function' && !orig.__krHolidayHooked) {
@@ -36355,6 +36453,7 @@
         bootKoreanHolidayPatch();
       }
     })();
+
 
   </script>
 </body>
