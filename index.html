@@ -34168,6 +34168,901 @@
       document.addEventListener('focusin', (e) => applyNoSpellcheck(e.target), true);
     })();
 
+    // ==================== [다이어리 패치 v2] 프리노트 (2단 폴더 아코디언 트리 · 1px 슬림 테두리 · 속지 4종) ====================
+    (function applyDiaryFreeNoteFolderPatch() {
+      const FOLDER_COLORS = [
+        '#FCE8E2', '#FEF3C7', '#DCFCE7', '#DBEAFE', '#EDE9FE', '#FCE7F3', '#E5E7EB'
+      ];
+      const FOLDER_EMOJIS = [
+        '📁', '🎀', '🍓', '💡', '📝', '🎬', '📚', '✈️', '🛍️', '💌', '🍀', '⭐', '🧸', '🎵', '💼', '🔒'
+      ];
+      const PAPER_STYLES = [
+        { id: 'plain', label: '무지' },
+        { id: 'lined', label: '줄노트' },
+        { id: 'grid', label: '모눈' },
+        { id: 'dot', label: '도트' }
+      ];
+
+      let isFreeNoteActive = false;
+      let activeNoteId = '';
+      let lastSelectedFolderId = '';
+      let searchQuery = '';
+      let isWideEditor = false;
+      let mobileStage = 'list'; // 'list' | 'editor'
+      let editingFolderModalId = '';
+      let saveDebounceTimer = null;
+      let initializedExpand = false;
+      const expandedFolderIds = new Set();
+
+      let cachedActiveTabClass = '';
+      let cachedActiveTabStyle = '';
+      let cachedInactiveTabClass = '';
+      let cachedInactiveTabStyle = '';
+
+      const esc = (s) => (typeof escapeHtml === 'function'
+        ? escapeHtml(String(s ?? ''))
+        : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
+
+      function nowStr() {
+        const d = new Date();
+        const p = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}.${p(d.getMonth() + 1)}.${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+      }
+
+      function todayYmd() {
+        const d = new Date();
+        const p = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+      }
+
+      function ensureFreeNoteState() {
+        if (typeof state === 'undefined' || !state) return { folders: [], notes: [] };
+        if (!state.freeNote || typeof state.freeNote !== 'object') {
+          state.freeNote = {
+            folders: [
+              { id: 'fnf_default_1', name: '기본 폴더', emoji: '📁', color: '#FCE8E2', createdAt: Date.now() }
+            ],
+            notes: []
+          };
+        }
+        if (!Array.isArray(state.freeNote.folders)) state.freeNote.folders = [];
+        if (!Array.isArray(state.freeNote.notes)) state.freeNote.notes = [];
+
+        if (!initializedExpand && state.freeNote.folders.length > 0) {
+          initializedExpand = true;
+          expandedFolderIds.add(state.freeNote.folders[0].id);
+          lastSelectedFolderId = state.freeNote.folders[0].id;
+        }
+        return state.freeNote;
+      }
+
+      // 1) 1px 얇은 노트 테두리 & 속지 4종 스타일 주입
+      function injectFreeNoteStyles() {
+        let st = document.getElementById('freenote-patch-styles');
+        if (!st) {
+          st = document.createElement('style');
+          st.id = 'freenote-patch-styles';
+          document.head.appendChild(st);
+        }
+        st.textContent = `
+          #freenote-root .fnote-item-card {
+            box-sizing: border-box !important;
+            background-color: var(--paper-card);
+            border: 1px solid var(--line-subtle) !important;
+            box-shadow: none !important;
+            outline: none !important;
+            transition: background-color 0.14s ease, border-color 0.14s ease;
+          }
+          #freenote-root .fnote-item-card:hover {
+            border-color: var(--border-soft) !important;
+          }
+          #freenote-root .fnote-item-card.is-selected {
+            background-color: color-mix(in srgb, var(--accent-soft) 45%, var(--paper-card));
+            border: 1px solid var(--accent) !important;
+            box-shadow: none !important;
+          }
+          #fnote-body-textarea {
+            line-height: 28px !important;
+            background-attachment: local !important;
+            resize: none;
+            border: 1px solid var(--line-subtle) !important;
+          }
+          #fnote-body-textarea.paper-plain {
+            background-image: none;
+          }
+          #fnote-body-textarea.paper-lined {
+            background-image: repeating-linear-gradient(
+              to bottom,
+              transparent 0px,
+              transparent 27px,
+              var(--line-subtle) 27px,
+              var(--line-subtle) 28px
+            );
+            background-position: 0 8px;
+          }
+          #fnote-body-textarea.paper-grid {
+            background-size: 24px 24px;
+            background-image:
+              linear-gradient(to right, var(--line-subtle) 1px, transparent 1px),
+              linear-gradient(to bottom, var(--line-subtle) 1px, transparent 1px);
+          }
+          #fnote-body-textarea.paper-dot {
+            background-size: 22px 22px;
+            background-image: radial-gradient(var(--border-soft) 1.25px, transparent 1.25px);
+          }
+        `;
+      }
+
+      // 2) 다이어리 상단 탭 바에 [프리노트] 탭 버튼 주입
+      function getDiaryTabBar() {
+        const sampleBtn = document.querySelector('#window-diary button[onclick*="switchDiaryTab"]');
+        return sampleBtn ? sampleBtn.parentElement : null;
+      }
+
+      function captureNativeTabStyles(bar) {
+        if (!bar || (cachedActiveTabClass && cachedInactiveTabClass)) return;
+        const nativeBtns = Array.from(bar.querySelectorAll('button')).filter(b => !b.dataset.freenoteTab);
+        if (nativeBtns.length < 2) return;
+
+        const cur = typeof currentTab !== 'undefined' ? currentTab : 'monthly';
+        const actBtn = nativeBtns.find(b =>
+          (b.getAttribute('onclick') || '').includes(`'${cur}'`) ||
+          (b.getAttribute('onclick') || '').includes(`"${cur}"`)
+        );
+        const inactBtn = nativeBtns.find(b => b !== actBtn) || nativeBtns[1];
+
+        if (actBtn) {
+          cachedActiveTabClass = actBtn.className;
+          cachedActiveTabStyle = actBtn.getAttribute('style') || '';
+        }
+        if (inactBtn) {
+          cachedInactiveTabClass = inactBtn.className;
+          cachedInactiveTabStyle = inactBtn.getAttribute('style') || '';
+        }
+      }
+
+      function syncFreeNoteTabButtonVisual() {
+        const bar = getDiaryTabBar();
+        if (!bar) return;
+        const fnBtn = bar.querySelector('[data-freenote-tab="1"]');
+        if (!fnBtn) return;
+
+        const nativeBtns = Array.from(bar.querySelectorAll('button')).filter(b => !b.dataset.freenoteTab);
+        if (isFreeNoteActive) {
+          nativeBtns.forEach((b) => {
+            if (cachedInactiveTabClass) b.className = cachedInactiveTabClass;
+            if (cachedInactiveTabStyle !== undefined) b.setAttribute('style', cachedInactiveTabStyle);
+          });
+          if (cachedActiveTabClass) {
+            fnBtn.className = cachedActiveTabClass;
+            fnBtn.setAttribute('style', cachedActiveTabStyle);
+          } else {
+            fnBtn.classList.add('accent-pill');
+          }
+        } else {
+          if (cachedInactiveTabClass) {
+            fnBtn.className = cachedInactiveTabClass;
+            fnBtn.setAttribute('style', cachedInactiveTabStyle);
+          } else {
+            fnBtn.classList.remove('accent-pill');
+          }
+        }
+      }
+
+      function injectFreeNoteTabButton() {
+        const bar = getDiaryTabBar();
+        if (!bar) return;
+        captureNativeTabStyles(bar);
+
+        if (!bar.querySelector('[data-freenote-tab="1"]')) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.dataset.freenoteTab = '1';
+          btn.className = cachedInactiveTabClass || 'px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold transition-all';
+          if (cachedInactiveTabStyle) btn.setAttribute('style', cachedInactiveTabStyle);
+          btn.textContent = '프리노트';
+          btn.onclick = () => openDiaryFreeNoteTab();
+          bar.appendChild(btn);
+        }
+        syncFreeNoteTabButtonVisual();
+      }
+
+      window.openDiaryFreeNoteTab = function () {
+        const bar = getDiaryTabBar();
+        captureNativeTabStyles(bar);
+        isFreeNoteActive = true;
+
+        const fn = ensureFreeNoteState();
+        if (!activeNoteId && fn.notes.length > 0) {
+          activeNoteId = fn.notes[0].id;
+          if (fn.notes[0].folderId) expandedFolderIds.add(fn.notes[0].folderId);
+        }
+        injectFreeNoteTabButton();
+        renderFreeNoteView();
+      };
+
+      // 3) 자동 저장 스케줄러
+      function scheduleAutoSave() {
+        const statusEl = document.getElementById('fnote-autosave-status');
+        if (statusEl) statusEl.textContent = '저장 중...';
+        if (saveDebounceTimer) clearTimeout(saveDebounceTimer);
+        saveDebounceTimer = setTimeout(() => {
+          if (typeof saveState === 'function') saveState();
+          const stEl = document.getElementById('fnote-autosave-status');
+          if (stEl) stEl.textContent = `자동 저장됨 · ${nowStr()}`;
+        }, 300);
+      }
+
+      // 4) 폴더 추가 · 수정 · 삭제 모달
+      function ensureFolderModalDOM() {
+        if (document.getElementById('freenote-folder-modal')) return;
+        const modal = document.createElement('div');
+        modal.id = 'freenote-folder-modal';
+        modal.className = 'hidden fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-4 select-text';
+        modal.onclick = (e) => { if (e.target === modal) modal.classList.add('hidden'); };
+        modal.innerHTML = `
+          <div class="os-window w-full max-w-sm rounded-2xl p-5 space-y-4" onclick="event.stopPropagation()">
+            <div class="flex items-center justify-between pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
+              <h3 id="fnf-modal-title" class="text-sm sm:text-base font-bold">📁 새 폴더 만들기</h3>
+              <button type="button" onclick="document.getElementById('freenote-folder-modal').classList.add('hidden')"
+                      class="text-xs font-bold px-2 py-1">✕</button>
+            </div>
+
+            <div class="space-y-3.5 text-xs sm:text-sm">
+              <div>
+                <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">폴더 이름</label>
+                <input id="fnf-name-input" type="text" maxlength="28" spellcheck="false" placeholder="폴더 이름 입력"
+                       onkeydown="if(event.key==='Enter') saveFreeNoteFolderModal()"
+                       class="w-full px-3 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold" />
+              </div>
+
+              <div>
+                <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">폴더 아이콘</label>
+                <div class="flex items-center gap-2 mb-1.5">
+                  <input id="fnf-emoji-input" type="text" maxlength="4" value="📁"
+                         class="w-12 py-1.5 rounded-xl theme-input text-center text-base" />
+                  <span class="text-[11px]" style="color: var(--ink-soft);">직접 입력하거나 아래에서 선택하세요</span>
+                </div>
+                <div class="grid grid-cols-8 gap-1">
+                  ${FOLDER_EMOJIS.map(em => `
+                    <button type="button" onclick="document.getElementById('fnf-emoji-input').value='${em}'"
+                            class="h-8 rounded-lg cozy-btn text-sm flex items-center justify-center">${em}</button>
+                  `).join('')}
+                </div>
+              </div>
+
+              <div>
+                <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">폴더 포인트 색상</label>
+                <input type="hidden" id="fnf-color-input" value="#FCE8E2" />
+                <div id="fnf-color-swatches" class="flex flex-wrap items-center gap-2"></div>
+              </div>
+
+              <div class="pt-1 flex items-center justify-between gap-2">
+                <button type="button" id="fnf-delete-btn" onclick="deleteFreeNoteFolderFromModal()"
+                        class="hidden px-3 py-2 rounded-xl cozy-btn text-xs font-bold text-rose-500">폴더 삭제</button>
+                <div class="flex-1 flex justify-end gap-2">
+                  <button type="button" onclick="document.getElementById('freenote-folder-modal').classList.add('hidden')"
+                          class="px-3.5 py-2 rounded-xl cozy-btn text-xs font-bold">취소</button>
+                  <button type="button" onclick="saveFreeNoteFolderModal()"
+                          class="px-4 py-2 rounded-xl cozy-btn accent-btn text-xs font-bold">저장하기</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+        document.body.appendChild(modal);
+      }
+
+      window.selectFnFolderColor = function (hex) {
+        const inp = document.getElementById('fnf-color-input');
+        if (inp) inp.value = hex;
+        const box = document.getElementById('fnf-color-swatches');
+        if (!box) return;
+        box.innerHTML = FOLDER_COLORS.map(c => `
+          <button type="button" onclick="selectFnFolderColor('${c}')"
+                  class="w-7 h-7 rounded-full transition-transform ${c === hex ? 'scale-110' : 'opacity-80 hover:opacity-100'}"
+                  style="background-color:${c}; border: ${c === hex ? '2px solid var(--ink-dark)' : '1px solid rgba(0,0,0,0.12)'};"></button>
+        `).join('');
+      };
+
+      window.openFreeNoteFolderModal = function (folderId = '', ev = null) {
+        if (ev) ev.stopPropagation();
+        ensureFolderModalDOM();
+        const fn = ensureFreeNoteState();
+        const existing = fn.folders.find(f => f.id === folderId);
+        editingFolderModalId = existing ? existing.id : '';
+
+        document.getElementById('fnf-modal-title').textContent = existing ? '✏️ 폴더 수정' : '📁 새 폴더 만들기';
+        document.getElementById('fnf-name-input').value = existing ? existing.name : '';
+        document.getElementById('fnf-emoji-input').value = existing ? (existing.emoji || '📁') : '📁';
+        selectFnFolderColor(existing ? (existing.color || '#FCE8E2') : '#FCE8E2');
+        document.getElementById('fnf-delete-btn').classList.toggle('hidden', !existing);
+
+        document.getElementById('freenote-folder-modal').classList.remove('hidden');
+        setTimeout(() => document.getElementById('fnf-name-input')?.focus(), 50);
+      };
+
+      window.saveFreeNoteFolderModal = function () {
+        const fn = ensureFreeNoteState();
+        const name = (document.getElementById('fnf-name-input')?.value || '').trim();
+        const emoji = (document.getElementById('fnf-emoji-input')?.value || '').trim() || '📁';
+        const color = document.getElementById('fnf-color-input')?.value || '#FCE8E2';
+
+        if (!name) return showToast('폴더 이름을 입력해 주세요.');
+
+        if (editingFolderModalId) {
+          const target = fn.folders.find(f => f.id === editingFolderModalId);
+          if (target) {
+            target.name = name;
+            target.emoji = emoji;
+            target.color = color;
+          }
+        } else {
+          const newFolder = {
+            id: 'fnf_' + Date.now(),
+            name,
+            emoji,
+            color,
+            createdAt: Date.now()
+          };
+          fn.folders.push(newFolder);
+          expandedFolderIds.add(newFolder.id);
+          lastSelectedFolderId = newFolder.id;
+        }
+
+        if (typeof saveState === 'function') saveState();
+        document.getElementById('freenote-folder-modal')?.classList.add('hidden');
+        renderFreeNoteTreeSlot();
+        renderFreeNoteEditorSlot();
+      };
+
+      window.deleteFreeNoteFolderFromModal = function () {
+        if (!editingFolderModalId) return;
+        const fn = ensureFreeNoteState();
+        const target = fn.folders.find(f => f.id === editingFolderModalId);
+        if (!target) return;
+
+        const noteCount = fn.notes.filter(n => n.folderId === target.id).length;
+        const msg = noteCount > 0
+          ? `'${target.name}' 폴더를 삭제할까요?\n(안에 있던 노트 ${noteCount}개는 지워지지 않고 '미분류' 폴더로 안전하게 이동됩니다.)`
+          : `'${target.name}' 폴더를 삭제할까요?`;
+
+        if (!window.confirm(msg)) return;
+
+        fn.notes.forEach((n) => {
+          if (n.folderId === target.id) {
+            n.folderId = '';
+            expandedFolderIds.add('__uncat__');
+          }
+        });
+        fn.folders = fn.folders.filter(f => f.id !== target.id);
+        expandedFolderIds.delete(target.id);
+        if (lastSelectedFolderId === target.id) {
+          lastSelectedFolderId = fn.folders[0]?.id || '';
+        }
+
+        if (typeof saveState === 'function') saveState();
+        document.getElementById('freenote-folder-modal')?.classList.add('hidden');
+        renderFreeNoteTreeSlot();
+        renderFreeNoteEditorSlot();
+        if (typeof showToast === 'function') showToast('폴더가 삭제되었습니다.');
+      };
+
+      // 5) 폴더 클릭 시 펼침/접기 토글 & 노트 추가/선택/편집 액션
+      window.toggleFreeNoteFolderAccordion = function (folderKey) {
+        if (expandedFolderIds.has(folderKey)) {
+          expandedFolderIds.delete(folderKey);
+        } else {
+          expandedFolderIds.add(folderKey);
+          if (folderKey !== '__uncat__') lastSelectedFolderId = folderKey;
+        }
+        renderFreeNoteTreeSlot();
+      };
+
+      window.createNewFreeNote = function (targetFolderId = '', ev = null) {
+        if (ev) ev.stopPropagation();
+        const fn = ensureFreeNoteState();
+
+        let folderId = targetFolderId;
+        if (!folderId) {
+          const validIds = new Set(fn.folders.map(f => f.id));
+          if (lastSelectedFolderId && validIds.has(lastSelectedFolderId)) {
+            folderId = lastSelectedFolderId;
+          } else if (fn.folders[0]) {
+            folderId = fn.folders[0].id;
+          }
+        }
+
+        const newNote = {
+          id: 'fnn_' + Date.now(),
+          folderId: folderId || '',
+          title: '',
+          text: '',
+          paper: 'lined',
+          pinned: false,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          updatedLabel: nowStr()
+        };
+
+        fn.notes.unshift(newNote);
+        activeNoteId = newNote.id;
+        mobileStage = 'editor';
+
+        if (folderId) {
+          expandedFolderIds.add(folderId);
+          lastSelectedFolderId = folderId;
+        } else {
+          expandedFolderIds.add('__uncat__');
+        }
+
+        if (typeof saveState === 'function') saveState();
+        renderFreeNoteView();
+        setTimeout(() => document.getElementById('fnote-title-input')?.focus(), 40);
+      };
+
+      window.selectFreeNoteItem = function (noteId, ev = null) {
+        if (ev) ev.stopPropagation();
+        const fn = ensureFreeNoteState();
+        const found = fn.notes.find(n => n.id === noteId);
+        if (!found) return;
+
+        activeNoteId = found.id;
+        if (found.folderId) lastSelectedFolderId = found.folderId;
+        mobileStage = 'editor';
+
+        if (window.innerWidth < 768) {
+          renderFreeNoteView();
+        } else {
+          renderFreeNoteTreeSlot();
+          renderFreeNoteEditorSlot();
+        }
+      };
+
+      window.backToFreeNoteTreeMobile = function () {
+        mobileStage = 'list';
+        renderFreeNoteView();
+      };
+
+      window.onFreeNoteSearchInput = function (val) {
+        searchQuery = val || '';
+        renderFreeNoteTreeSlot();
+      };
+
+      window.onFreeNoteTitleLive = function (val) {
+        const fn = ensureFreeNoteState();
+        const note = fn.notes.find(n => n.id === activeNoteId);
+        if (!note) return;
+        note.title = val;
+        note.updatedAt = Date.now();
+        note.updatedLabel = nowStr();
+        renderFreeNoteTreeSlot();
+        scheduleAutoSave();
+      };
+
+      window.onFreeNoteBodyLive = function (val) {
+        const fn = ensureFreeNoteState();
+        const note = fn.notes.find(n => n.id === activeNoteId);
+        if (!note) return;
+        note.text = val;
+        note.updatedAt = Date.now();
+        note.updatedLabel = nowStr();
+        const lenEl = document.getElementById('fnote-char-count');
+        if (lenEl) lenEl.textContent = `${val.length.toLocaleString('ko-KR')}자`;
+        renderFreeNoteTreeSlot();
+        scheduleAutoSave();
+      };
+
+      window.changeActiveFreeNoteFolder = function (newFolderId) {
+        const fn = ensureFreeNoteState();
+        const note = fn.notes.find(n => n.id === activeNoteId);
+        if (!note) return;
+        note.folderId = newFolderId || '';
+        note.updatedAt = Date.now();
+        note.updatedLabel = nowStr();
+        if (newFolderId) {
+          expandedFolderIds.add(newFolderId);
+          lastSelectedFolderId = newFolderId;
+        } else {
+          expandedFolderIds.add('__uncat__');
+        }
+        if (typeof saveState === 'function') saveState();
+        renderFreeNoteTreeSlot();
+      };
+
+      window.setActiveFreeNotePaper = function (paperId) {
+        const fn = ensureFreeNoteState();
+        const note = fn.notes.find(n => n.id === activeNoteId);
+        if (!note) return;
+        note.paper = paperId;
+        if (typeof saveState === 'function') saveState();
+        renderFreeNoteEditorSlot();
+      };
+
+      window.toggleActiveFreeNotePin = function () {
+        const fn = ensureFreeNoteState();
+        const note = fn.notes.find(n => n.id === activeNoteId);
+        if (!note) return;
+        note.pinned = !note.pinned;
+        note.updatedAt = Date.now();
+        if (typeof saveState === 'function') saveState();
+        renderFreeNoteTreeSlot();
+        renderFreeNoteEditorSlot();
+      };
+
+      window.toggleFreeNoteWideMode = function () {
+        isWideEditor = !isWideEditor;
+        renderFreeNoteView();
+      };
+
+      window.deleteActiveFreeNote = function () {
+        const fn = ensureFreeNoteState();
+        const note = fn.notes.find(n => n.id === activeNoteId);
+        if (!note) return;
+        const label = (note.title || '').trim() || '제목 없는 노트';
+        if (!window.confirm(`'${label}' 노트를 삭제할까요?\n(삭제 후 [시작] → 휴지통에서 2주 내 복구할 수 있습니다.)`)) return;
+
+        const prevFolder = note.folderId;
+        fn.notes = fn.notes.filter(n => n.id !== activeNoteId);
+
+        const nextInSameFolder = fn.notes.find(n => n.folderId === prevFolder) || fn.notes[0] || null;
+        activeNoteId = nextInSameFolder ? nextInSameFolder.id : '';
+        mobileStage = 'list';
+
+        if (typeof saveState === 'function') saveState();
+        renderFreeNoteView();
+        if (typeof showToast === 'function') showToast('🗑️ 노트가 삭제되었습니다.');
+      };
+
+      // 빠른 서식 삽입 (체크박스 · 완료전환 · 구분선 · 오늘날짜)
+      window.insertFreeNoteSnippet = function (kind) {
+        const ta = document.getElementById('fnote-body-textarea');
+        if (!ta) return;
+        const start = ta.selectionStart ?? ta.value.length;
+        const end = ta.selectionEnd ?? ta.value.length;
+        const val = ta.value;
+
+        if (kind === 'toggle_check') {
+          const lineStart = val.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+          const lineEndIdx = val.indexOf('\n', start);
+          const lineEnd = lineEndIdx === -1 ? val.length : lineEndIdx;
+          const line = val.slice(lineStart, lineEnd);
+          let nextLine = line;
+          if (line.includes('☐ ')) nextLine = line.replace('☐ ', '☑ ');
+          else if (line.includes('☑ ')) nextLine = line.replace('☑ ', '☐ ');
+          else nextLine = `☐ ${line}`;
+
+          ta.value = val.slice(0, lineStart) + nextLine + val.slice(lineEnd);
+          onFreeNoteBodyLive(ta.value);
+          ta.focus();
+          ta.setSelectionRange(lineStart + nextLine.length, lineStart + nextLine.length);
+          return;
+        }
+
+        let insertTxt = '';
+        if (kind === 'todo') insertTxt = (start > 0 && val[start - 1] !== '\n' ? '\n' : '') + '☐ ';
+        else if (kind === 'divider') insertTxt = (start > 0 && val[start - 1] !== '\n' ? '\n' : '') + '────────────────────\n';
+        else if (kind === 'date') insertTxt = `[${todayYmd()}] `;
+
+        ta.value = val.slice(0, start) + insertTxt + val.slice(end);
+        onFreeNoteBodyLive(ta.value);
+        ta.focus();
+        const cursor = start + insertTxt.length;
+        ta.setSelectionRange(cursor, cursor);
+      };
+
+      // 6) 좌측 폴더 트리 + 펼쳐진 하위 노트 카드 렌더링
+      function sortNotesList(arr) {
+        return [...arr].sort((a, b) => {
+          if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+          return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
+        });
+      }
+
+      function matchesSearch(note, qLower) {
+        if (!qLower) return true;
+        return `${note.title || ''}\n${note.text || ''}`.toLowerCase().includes(qLower);
+      }
+
+      function renderNoteCardHTML(note) {
+        const isSel = note.id === activeNoteId;
+        const title = (note.title || '').trim() || '제목 없는 노트';
+        const preview = (note.text || '').replace(/\s+/g, ' ').trim() || '내용 없음';
+
+        return `
+          <div onclick="selectFreeNoteItem('${esc(note.id)}', event)"
+               class="fnote-item-card ${isSel ? 'is-selected' : ''} rounded-xl px-3 py-2.5 cursor-pointer space-y-0.5">
+            <div class="flex items-center justify-between gap-1.5">
+              <p class="text-xs font-bold truncate">${note.pinned ? '📌 ' : ''}${esc(title)}</p>
+            </div>
+            <p class="text-[11px] truncate" style="color: var(--ink-soft);">${esc(preview)}</p>
+            <p class="text-[10px] tabular-nums" style="color: var(--ink-soft); opacity: 0.8;">${esc(note.updatedLabel || '')}</p>
+          </div>
+        `;
+      }
+
+      function renderFolderAccordionBlock(folderObj, notesInFolder, isUncategorized = false) {
+        const q = searchQuery.trim().toLowerCase();
+        const filteredNotes = sortNotesList(notesInFolder.filter(n => matchesSearch(n, q)));
+
+        // 검색 중일 때는 일치하는 노트가 있는 폴더만 자동 펼침 표시
+        if (q && filteredNotes.length === 0) return '';
+
+        const folderKey = isUncategorized ? '__uncat__' : folderObj.id;
+        const isOpen = q ? true : expandedFolderIds.has(folderKey);
+        const arrow = isOpen ? '▾' : '▸';
+
+        const notesListHTML = isOpen
+          ? `<div class="pl-3.5 ml-2.5 mt-1.5 mb-2 space-y-1.5" style="border-left: 1px solid var(--line-subtle);">
+              ${filteredNotes.length > 0
+                ? filteredNotes.map(renderNoteCardHTML).join('')
+                : `<div class="py-2 px-2.5 text-[11px] flex items-center justify-between" style="color: var(--ink-soft);">
+                     <span>비어 있는 폴더예요</span>
+                     ${!isUncategorized ? `<button type="button" onclick="createNewFreeNote('${esc(folderObj.id)}', event)" class="font-bold underline" style="color: var(--accent);">+ 첫 노트 쓰기</button>` : ''}
+                   </div>`
+              }
+            </div>`
+          : '';
+
+        return `
+          <div>
+            <div onclick="toggleFreeNoteFolderAccordion('${esc(folderKey)}')"
+                 class="group w-full px-2.5 py-2 rounded-xl cursor-pointer flex items-center justify-between gap-1.5 text-xs font-bold transition-colors hover:bg-black/[0.04]"
+                 style="${isOpen ? 'background-color: var(--paper-sub, rgba(0,0,0,0.025));' : ''}">
+              <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                <span class="text-[10px] w-3 text-center opacity-65 shrink-0">${arrow}</span>
+                ${!isUncategorized ? `<span class="w-2 h-2 rounded-full shrink-0" style="background-color:${esc(folderObj.color || '#FCE8E2')}; border:1px solid rgba(0,0,0,0.12);"></span>` : ''}
+                <span class="shrink-0">${isUncategorized ? '📂' : esc(folderObj.emoji || '📁')}</span>
+                <span class="truncate">${isUncategorized ? '미분류 노트' : esc(folderObj.name)}</span>
+              </div>
+
+              <div class="flex items-center gap-1 shrink-0">
+                ${!isUncategorized ? `
+                  <button type="button" onclick="createNewFreeNote('${esc(folderObj.id)}', event)"
+                          title="이 폴더에 새 노트 추가"
+                          class="w-5 h-5 rounded-md cozy-btn text-xs font-bold flex items-center justify-center opacity-70 hover:opacity-100">+</button>
+                  <button type="button" onclick="openFreeNoteFolderModal('${esc(folderObj.id)}', event)"
+                          title="폴더 이름·색상 수정"
+                          class="w-5 h-5 rounded-md cozy-btn text-[10px] flex items-center justify-center opacity-55 hover:opacity-100">✎</button>
+                ` : ''}
+                <span class="min-w-[18px] text-right text-[10.5px] tabular-nums opacity-65">${filteredNotes.length}</span>
+              </div>
+            </div>
+            ${notesListHTML}
+          </div>
+        `;
+      }
+
+      function renderFreeNoteTreeSlot() {
+        const slot = document.getElementById('fnote-tree-slot');
+        if (!slot) return;
+        const fn = ensureFreeNoteState();
+        const validFolderIds = new Set(fn.folders.map(f => f.id));
+
+        const folderBlocks = fn.folders.map((f) => {
+          const notes = fn.notes.filter(n => n && n.folderId === f.id);
+          return renderFolderAccordionBlock(f, notes, false);
+        }).join('');
+
+        const uncatNotes = fn.notes.filter(n => n && (!n.folderId || !validFolderIds.has(n.folderId)));
+        const uncatBlock = uncatNotes.length > 0
+          ? renderFolderAccordionBlock(null, uncatNotes, true)
+          : '';
+
+        const combinedHTML = (folderBlocks + uncatBlock).trim();
+
+        slot.innerHTML = combinedHTML || `
+          <div class="py-10 text-center space-y-2">
+            <p class="text-xs font-bold" style="color: var(--ink-soft);">
+              ${searchQuery.trim() ? '검색어와 일치하는 노트가 없어요' : '폴더를 눌러 노트를 작성해 보세요 ✨'}
+            </p>
+          </div>
+        `;
+      }
+
+      // 7) 우측 노트 에디터 렌더링
+      function renderFreeNoteEditorSlot() {
+        const slot = document.getElementById('fnote-editor-slot');
+        if (!slot) return;
+
+        const fn = ensureFreeNoteState();
+        const note = fn.notes.find(n => n.id === activeNoteId);
+
+        if (!note) {
+          slot.innerHTML = `
+            <div class="h-full min-h-[380px] flex flex-col items-center justify-center text-center p-6 space-y-3">
+              <div class="text-3xl">📒</div>
+              <div class="space-y-1">
+                <p class="text-sm font-bold">선택된 노트가 없습니다</p>
+                <p class="text-xs" style="color: var(--ink-soft);">좌측 폴더를 클릭해 노트를 열거나 새 노트를 만들어 자유롭게 적어보세요!</p>
+              </div>
+              <button type="button" onclick="createNewFreeNote()"
+                      class="px-4 py-2 rounded-xl cozy-btn accent-btn text-xs font-bold">+ 새 노트 작성하기</button>
+            </div>
+          `;
+          return;
+        }
+
+        const curPaper = note.paper || 'lined';
+
+        slot.innerHTML = `
+          <div class="flex flex-col h-full gap-3">
+            <!-- 상단 툴바 -->
+            <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button type="button" onclick="backToFreeNoteTreeMobile()"
+                        class="md:hidden px-2.5 py-1 rounded-xl cozy-btn text-xs font-bold">← 폴더·목록</button>
+
+                <button type="button" onclick="toggleFreeNoteWideMode()"
+                        class="hidden md:inline-flex px-2.5 py-1 rounded-xl cozy-btn text-xs font-bold">
+                  ${isWideEditor ? '⇤ 폴더 보기' : '⤢ 넓게 쓰기'}
+                </button>
+
+                <select onchange="changeActiveFreeNoteFolder(this.value)"
+                        class="px-2.5 py-1 rounded-xl theme-input text-xs font-bold max-w-[160px]">
+                  <option value="" ${!note.folderId ? 'selected' : ''}>📂 미분류</option>
+                  ${fn.folders.map(f => `
+                    <option value="${esc(f.id)}" ${note.folderId === f.id ? 'selected' : ''}>
+                      ${esc(f.emoji || '📁')} ${esc(f.name)}
+                    </option>
+                  `).join('')}
+                </select>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1">
+                <div class="flex items-center gap-0.5 p-0.5 rounded-xl cozy-sub-card">
+                  ${PAPER_STYLES.map(ps => `
+                    <button type="button" onclick="setActiveFreeNotePaper('${ps.id}')"
+                            class="px-2 py-1 rounded-lg text-[11px] font-bold transition-all ${curPaper === ps.id ? 'accent-pill' : 'opacity-70 hover:opacity-100'}">
+                      ${ps.label}
+                    </button>
+                  `).join('')}
+                </div>
+
+                <button type="button" onclick="toggleActiveFreeNotePin()"
+                        class="px-2.5 py-1 rounded-xl text-xs font-bold ${note.pinned ? 'accent-pill' : 'cozy-btn'}"
+                        title="폴더 상단 고정">📌 ${note.pinned ? '고정됨' : '고정'}</button>
+
+                <button type="button" onclick="deleteActiveFreeNote()"
+                        class="px-2.5 py-1 rounded-xl cozy-btn text-xs font-bold text-rose-500" title="노트 삭제">🗑️</button>
+              </div>
+            </div>
+
+            <!-- 노트 제목 입력 -->
+            <input id="fnote-title-input" type="text" spellcheck="false"
+                   value="${esc(note.title || '')}"
+                   placeholder="노트 제목을 입력하세요"
+                   oninput="onFreeNoteTitleLive(this.value)"
+                   class="w-full px-1 py-1 bg-transparent text-base sm:text-lg font-bold focus:outline-none"
+                   style="color: var(--ink-dark);" />
+
+            <!-- 빠른 도구 모음 -->
+            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div class="flex flex-wrap items-center gap-1">
+                <button type="button" onclick="insertFreeNoteSnippet('todo')" class="px-2 py-1 rounded-lg cozy-btn font-bold">+ ☐ 할일</button>
+                <button type="button" onclick="insertFreeNoteSnippet('toggle_check')" class="px-2 py-1 rounded-lg cozy-btn font-bold">☑ 체크전환</button>
+                <button type="button" onclick="insertFreeNoteSnippet('divider')" class="px-2 py-1 rounded-lg cozy-btn font-bold">─ 구분선</button>
+                <button type="button" onclick="insertFreeNoteSnippet('date')" class="px-2 py-1 rounded-lg cozy-btn font-bold">📅 오늘날짜</button>
+              </div>
+              <div class="flex items-center gap-2 tabular-nums" style="color: var(--ink-soft);">
+                <span id="fnote-char-count">${(note.text || '').length.toLocaleString('ko-KR')}자</span>
+                <span>·</span>
+                <span id="fnote-autosave-status">${note.updatedLabel ? `저장됨 · ${esc(note.updatedLabel)}` : '자동 저장 대기'}</span>
+              </div>
+            </div>
+
+            <!-- 노트 본문 속지 에디터 -->
+            <textarea id="fnote-body-textarea" spellcheck="false"
+                      placeholder="자유롭게 생각, 메모, 리스트, 덕질 기록을 적어보세요..."
+                      oninput="onFreeNoteBodyLive(this.value)"
+                      class="paper-${esc(curPaper)} flex-1 w-full min-h-[380px] sm:min-h-[460px] p-3.5 sm:p-4 rounded-xl theme-input text-xs sm:text-sm font-medium focus:outline-none">${esc(note.text || '')}</textarea>
+          </div>
+        `;
+      }
+
+      // 8) 전체 2단 레이아웃 렌더링 (좌측 폴더 아코디언 트리 + 우측 노트 에디터)
+      function renderFreeNoteView() {
+        injectFreeNoteStyles();
+        syncFreeNoteTabButtonVisual();
+
+        const container = document.getElementById('diary-content');
+        if (!container) return;
+
+        // 타이핑 도중 실시간 동기화가 들어와도 커서가 튀지 않도록 보호
+        const activeId = document.activeElement?.id || '';
+        if (document.getElementById('freenote-root') &&
+            (activeId === 'fnote-title-input' || activeId === 'fnote-body-textarea' || activeId === 'fnote-search-input')) {
+          renderFreeNoteTreeSlot();
+          return;
+        }
+
+        const hideTreeOnDesktop = isWideEditor ? 'md:hidden' : 'md:flex';
+        const mobileShowTree = mobileStage === 'list' ? 'flex' : 'hidden';
+        const mobileShowEditor = mobileStage === 'editor' ? 'flex' : 'hidden md:flex';
+
+        container.innerHTML = `
+          <div id="freenote-root" class="max-w-[1360px] mx-auto flex flex-col md:flex-row gap-3.5 min-h-[540px]">
+
+            <!-- 1. 좌측: 상단 검색창 + 폴더 클릭 펼침/접기 트리 사이드바 -->
+            <div class="${mobileShowTree} ${hideTreeOnDesktop} w-full md:w-72 shrink-0 cozy-card rounded-2xl p-3.5 flex-col gap-3">
+              <div class="flex items-center justify-between gap-1.5 pb-2" style="border-bottom: 1px solid var(--line-subtle);">
+                <span class="text-xs sm:text-sm font-bold">📒 내 폴더</span>
+                <div class="flex items-center gap-1">
+                  <button type="button" onclick="openFreeNoteFolderModal('')"
+                          class="px-2.5 py-1 rounded-xl cozy-btn text-[11px] font-bold">+ 새 폴더</button>
+                  <button type="button" onclick="createNewFreeNote()"
+                          class="px-2.5 py-1 rounded-xl cozy-btn accent-btn text-[11px] font-bold">+ 새 노트</button>
+                </div>
+              </div>
+
+              <!-- 폴더 리스트 최상단 검색창 -->
+              <input id="fnote-search-input" type="text" spellcheck="false"
+                     value="${esc(searchQuery)}"
+                     placeholder="🔍 노트 제목 · 내용 검색"
+                     oninput="onFreeNoteSearchInput(this.value)"
+                     class="w-full px-3 py-1.5 rounded-xl theme-input text-xs font-bold" />
+
+              <!-- 폴더 & 하위 노트 아코디언 트리 목록 -->
+              <div id="fnote-tree-slot" class="space-y-1 flex-1 max-h-[470px] overflow-y-auto pr-0.5"></div>
+            </div>
+
+            <!-- 2. 우측: 노트 작성 에디터 -->
+            <div id="fnote-editor-slot" class="${mobileShowEditor} flex-1 min-w-0 cozy-card rounded-2xl p-4 sm:p-5 flex-col"></div>
+
+          </div>
+        `;
+
+        renderFreeNoteTreeSlot();
+        renderFreeNoteEditorSlot();
+      }
+
+      // 9) 기존 다이어리 탭 전환 및 렌더링 함수와 연결
+      const origSwitchDiaryTab = window.switchDiaryTab;
+      if (typeof origSwitchDiaryTab === 'function' && !origSwitchDiaryTab.__freenoteHooked) {
+        window.switchDiaryTab = function (tab) {
+          if (tab === 'freenote') {
+            openDiaryFreeNoteTab();
+            return;
+          }
+          isFreeNoteActive = false;
+          const ret = origSwitchDiaryTab.apply(this, arguments);
+          injectFreeNoteTabButton();
+          return ret;
+        };
+        window.switchDiaryTab.__freenoteHooked = true;
+      }
+
+      const origRenderDiary = window.renderDiary;
+      if (typeof origRenderDiary === 'function' && !origRenderDiary.__freenoteHooked) {
+        window.renderDiary = function () {
+          injectFreeNoteTabButton();
+          if (isFreeNoteActive) {
+            renderFreeNoteView();
+            return;
+          }
+          const ret = origRenderDiary.apply(this, arguments);
+          injectFreeNoteTabButton();
+          return ret;
+        };
+        window.renderDiary.__freenoteHooked = true;
+      }
+
+      function bootFreeNotePatch() {
+        injectFreeNoteStyles();
+        injectFreeNoteTabButton();
+        const diaryWin = document.getElementById('window-diary');
+        if (diaryWin) {
+          new MutationObserver(() => injectFreeNoteTabButton()).observe(diaryWin, { childList: true, subtree: false });
+        }
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bootFreeNotePatch);
+      } else {
+        bootFreeNotePatch();
+      }
+    })();
+
 
   </script>
 </body>
