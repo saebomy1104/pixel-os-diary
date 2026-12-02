@@ -32529,7 +32529,7 @@
       else bootTrashBinPatch();
     })();
 
-    // ==================== [다이어리 패치 v2] 먼슬리 기간 일정 설정 & 주별 연속 막대 중앙 일정명 표시 ====================
+    // ==================== [다이어리 패치 v3] 먼슬리 기간 일정 설정 · 시간 일정 반투명/시간표기 복구 ====================
     (function applyMonthlyMultiDayEventsPatch() {
       let pendingNewEventRange = null;
       let isRenderingMultiDayDOM = false;
@@ -32571,11 +32571,67 @@
         return Boolean(ev && (ev.repeatYearly || ev.repeat || ev.yearly));
       }
 
+      function extractEventTimeText(ev) {
+        if (!ev || typeof ev !== 'object') return '';
+        const candidates = [
+          ev.time, ev.startTime, ev.eventTime, ev.atTime, ev.beginTime, ev.hhmm
+        ];
+        for (const raw of candidates) {
+          if (typeof raw === 'string' && raw.trim()) {
+            const m = raw.trim().match(/(\d{1,2}:\d{2})/);
+            return m ? m[1] : raw.trim();
+          }
+        }
+        if (typeof ev.hour === 'number') {
+          const hh = String(ev.hour).padStart(2, '0');
+          const mm = String(Number(ev.minute) || 0).padStart(2, '0');
+          return `${hh}:${mm}`;
+        }
+        return '';
+      }
+
+      function hexToRgba(hex, alpha) {
+        const clean = String(hex || '').trim().replace(/^#/, '');
+        if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+          const r = parseInt(clean[0] + clean[0], 16);
+          const g = parseInt(clean[1] + clean[1], 16);
+          const b = parseInt(clean[2] + clean[2], 16);
+          return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+        }
+        if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+          const r = parseInt(clean.slice(0, 2), 16);
+          const g = parseInt(clean.slice(2, 4), 16);
+          const b = parseInt(clean.slice(4, 6), 16);
+          return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+        }
+        const rgbMatch = clean.match(/^rgba?\(([^)]+)\)$/i);
+        if (rgbMatch) {
+          const parts = rgbMatch[1].split(',').map(v => v.trim());
+          if (parts.length >= 3) {
+            return `rgba(${parts[0]}, ${parts[1]}, ${parts[2]}, ${alpha})`;
+          }
+        }
+        return `rgba(252, 232, 226, ${alpha})`;
+      }
+
       function getEventCategoryColor(ev) {
         const cats = Array.isArray(state?.categories) ? state.categories : [];
         const cid = ev?.catId ?? ev?.categoryId ?? ev?.category;
         const found = cats.find(c => String(c.id) === String(cid) || c.name === cid);
         return found?.color || ev?.color || '#FCE8E2';
+      }
+
+      function getTimedBarBackground(ev, baseColor) {
+        const timeStr = extractEventTimeText(ev);
+        if (!timeStr) return baseColor;
+        return hexToRgba(baseColor, 0.42);
+      }
+
+      function formatEventLabelText(ev) {
+        const title = ev?.title || '일정';
+        const timeStr = extractEventTimeText(ev);
+        if (!timeStr) return title;
+        return `${timeStr} ${title}`;
       }
 
       // 특정 날짜(dateKey)에 해당 일정이 포함되는지 판별 (당일 / 기간 / 매년반복 모두 지원)
@@ -32624,6 +32680,9 @@
             padding: 0 !important;
             margin: 0 !important;
             background: transparent !important;
+          }
+          #desktop-root .md-timed-single-bar {
+            backdrop-filter: blur(1px);
           }
           #desktop-root .md-span-full-bar {
             position: relative !important;
@@ -32856,7 +32915,6 @@
         return '';
       }
 
-      // 셀이 스택 컨텍스트를 만들거나 내부 요소를 자르지 않도록 정리
       function prepareCalendarCellForSpan(cell) {
         const clsList = Array.from(cell.classList);
         const opCls = clsList.find(c => /^opacity-\d+$/.test(c));
@@ -32890,7 +32948,6 @@
 
           if (weekDates.every(d => !d)) continue;
 
-          // 셀 간 경계선(1px 보더/갭) 폭 측정
           let stepBorderPx = 1;
           const r0 = weekCells[0].getBoundingClientRect();
           const r1 = weekCells[1].getBoundingClientRect();
@@ -32898,7 +32955,6 @@
             stepBorderPx = Math.max(0, Math.round((r1.left - r0.left) - weekCells[0].clientWidth));
           }
 
-          // 이번 주(7칸)에 걸치는 일정 구간 수집
           const segments = [];
           allEvents.forEach((ev, orderIdx) => {
             if (!ev || !ev.date) return;
@@ -32919,6 +32975,7 @@
                   endCol: runEnd,
                   spanCols: runEnd - runStart + 1,
                   isMulti: multi,
+                  hasTime: Boolean(extractEventTimeText(ev)),
                   color: getEventCategoryColor(ev),
                   continuesLeft: multi && Boolean(doesEventCoverDate(ev, addDaysYmd(startDateKey, -1))),
                   continuesRight: multi && Boolean(doesEventCoverDate(ev, addDaysYmd(endDateKey, 1)))
@@ -32928,7 +32985,6 @@
             }
           });
 
-          // 긴 기간 일정을 위쪽 줄(lane)에 먼저 배정
           segments.sort((a, b) => {
             if (a.isMulti !== b.isMulti) return a.isMulti ? -1 : 1;
             if (a.startCol !== b.startCol) return a.startCol - b.startCol;
@@ -32936,7 +32992,6 @@
             return a.orderIdx - b.orderIdx;
           });
 
-          // 주간 레인(줄) 배정
           const lanes = [];
           segments.forEach((seg) => {
             let assigned = -1;
@@ -32957,14 +33012,12 @@
             seg.lane = assigned;
           });
 
-          // 각 날짜 칸에 레인별 막대 렌더링
           weekCells.forEach((cell, col) => {
             const dk = weekDates[col];
             if (!dk) return;
 
             prepareCalendarCellForSpan(cell);
 
-            // 기존 기본 이벤트 막대 정리
             cell.querySelectorAll('.md-events-lane-wrap').forEach(el => el.remove());
             const oldBars = Array.from(cell.querySelectorAll('.monthly-event-bar'));
             let hostContainer = null;
@@ -32977,7 +33030,6 @@
                 oldBars.forEach(b => b.remove());
               }
             }
-            // 기존 '+N' 초과 표시 정리
             Array.from(cell.children).forEach((ch, idx) => {
               if (idx === 0) return;
               if (ch !== hostContainer && /^\+\d+/.test((ch.textContent || '').trim())) {
@@ -32990,7 +33042,6 @@
               hostContainer.className = 'md-events-lane-wrap w-full space-y-0.5 mt-0.5';
               cell.appendChild(hostContainer);
             } else {
-              // 기존 컨테이너의 overflow-hidden을 반드시 제거해 다중일 라벨 잘림 방지!
               hostContainer.classList.remove('space-y-1', 'overflow-hidden', 'overflow-x-hidden', 'overflow-y-hidden');
               hostContainer.classList.add('md-events-lane-wrap', 'space-y-0.5', 'w-full');
             }
@@ -33010,7 +33061,6 @@
               const seg = lanes[l][col];
 
               if (!seg) {
-                // 아래 줄 막대 수평 정렬 유지용 투명 스페이서
                 const emptySpacer = document.createElement('div');
                 emptySpacer.className = `monthly-event-bar ${barClass} md-bar-spacer`;
                 emptySpacer.innerHTML = '&nbsp;';
@@ -33019,15 +33069,12 @@
               }
 
               if (!seg.isMulti) {
-                // 하루짜리 당일 일정: 해당 날짜 칸에만 표시
                 const singleBar = document.createElement('div');
-                singleBar.className = `monthly-event-bar ${barClass}`;
-                singleBar.style.backgroundColor = seg.color;
-                singleBar.textContent = seg.ev.title || '일정';
+                singleBar.className = `monthly-event-bar ${barClass}${seg.hasTime ? ' md-timed-single-bar' : ''}`;
+                singleBar.style.backgroundColor = getTimedBarBackground(seg.ev, seg.color);
+                singleBar.textContent = formatEventLabelText(seg.ev);
                 hostContainer.appendChild(singleBar);
               } else if (col === seg.startCol) {
-                // 2일 이상 기간 일정의 이번 주 시작 칸:
-                // 끝 칸까지 하나로 이어진 단일 색 막대 안에 일정명을 정중앙 정렬!
                 const extraPx = (seg.spanCols - 1) * stepBorderPx;
                 const widthExpr = seg.spanCols > 1
                   ? `calc(${seg.spanCols * 100}% + ${extraPx}px)`
@@ -33049,7 +33096,6 @@
                 barSlot.appendChild(fullBar);
                 hostContainer.appendChild(barSlot);
               } else {
-                // 기간 일정의 중간·끝 칸: 높이만 맞춰주고 위의 단일 연속 막대가 그대로 지나가게 비워둠
                 const holdSpacer = document.createElement('div');
                 holdSpacer.className = `monthly-event-bar ${barClass} md-bar-spacer`;
                 holdSpacer.innerHTML = '&nbsp;';
@@ -33057,7 +33103,6 @@
               }
             }
 
-            // 레인 제한 초과 시 +N 표시
             if (lastUsedLane >= maxVisibleLanes) {
               let hiddenCnt = 0;
               for (let l = maxVisibleLanes; l < lanes.length; l++) {
@@ -33202,7 +33247,6 @@
       if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootMultiDayPatch);
       else bootMultiDayPatch();
     })();
-
     // ==================== [하이브리드 실시간 동기화 패치 v2.8] 시작메뉴 프로필바 · 테마색상 · 사진압축 완벽 동기화 ====================
     (function applyFirebaseRealtimeHybridSyncPatch() {
       const FIREBASE_CONFIG = {
