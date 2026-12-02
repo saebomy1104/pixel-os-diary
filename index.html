@@ -33198,7 +33198,7 @@
       else bootMultiDayPatch();
     })();
 
-    // ==================== [하이브리드 실시간 동기화 패치 v2.3] 모바일 UI·세션 안정화 + 시작메뉴 통합 + 초기수신 안전잠금 ====================
+    // ==================== [하이브리드 실시간 동기화 패치 v2.4] 단일 구글카드 통합 · 실시간 버튼 제거 · 모바일 안정화 ====================
     (function applyFirebaseRealtimeHybridSyncPatch() {
       // ✅ 본인의 Firebase 설정값이 입력되어 있습니다.
       const FIREBASE_CONFIG = {
@@ -33226,13 +33226,14 @@
       let isApplyingRemote = false;
       let initialSyncReady = false;  // ⭐ 서버 최초 수신 완료 전까지 업로드 원천 차단
       let userInteracted = false;
-      let isSyncingStartBtn = false; // ⭐ 시작 메뉴 무한 루프 방지 가드
+      let isSyncingStartBtn = false;
+      let isRenderingAuthCard = false;
       let pushTimer = null;
       let photoCacheDbPromise = null;
       let currentSyncMode = 'off';   // 'off' | 'connecting' | 'live' | 'saving' | 'error'
       let lastSyncTimeText = '';
 
-      // 모듈별 마지막 동기화 해시 (변경된 모듈만 핀포인트 업로드 → 서버비 최소화!)
+      // 모듈별 마지막 동기화 해시 (변경된 모듈만 핀포인트 업로드)
       const lastModuleHashes = new Map();
       // gdrive://{fileId} -> ObjectURL 메모리 캐시
       const photoBlobUrlMap = new Map();
@@ -33252,7 +33253,7 @@
         return `${d.getFullYear()}.${pad(d.getMonth() + 1)}.${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
       }
 
-      // 모바일에서 시작 메뉴 & 프로필 설정 창이 화면 밖으로 잘리지 않도록 안전 스크롤 스타일 주입
+      // 모바일 안전 높이 스크롤 스타일 주입
       function injectMobileSafeStyles() {
         if (document.getElementById('fb-mobile-safe-styles')) return;
         const st = document.createElement('style');
@@ -33272,8 +33273,9 @@
         document.head.appendChild(st);
       }
 
-      // 혹시 이전 버전의 시작 메뉴 중복 카드가 남아있다면 즉시 제거
+      // 이전 버전 잔여 배지·중복 카드 즉시 정리
       document.getElementById('firebase-realtime-sync-card')?.remove();
+      document.getElementById('start-profile-live-badge')?.remove();
 
       // ---------------- 1. Firebase SDK 자동 로드 ----------------
       function loadScriptOnce(src) {
@@ -33357,7 +33359,7 @@
           }
         }
         try {
-          const raw = sessionStorage.getItem(DRIVE_TOKEN_KEY);
+          const raw = sessionStorage.setItem(DRIVE_TOKEN_KEY);
           if (raw) {
             const parsed = JSON.parse(raw);
             if (parsed.token && Date.now() < parsed.expiresAt) return parsed.token;
@@ -33708,7 +33710,7 @@
           });
 
           isFirstSnapshot = false;
-          initialSyncReady = true; // ⭐ 서버 최신본 수신 완료 → 이제부터 수정 시 안전 업로드 허용
+          initialSyncReady = true; // ⭐ 서버 최신본 수신 완료
           lastSyncTimeText = formatNowTime();
           setSyncModeUI('live');
 
@@ -33728,7 +33730,7 @@
         });
       }
 
-      // ---------------- 7. 통합 구글 로그인 / 로그아웃 (모바일·PWA 안정화) ----------------
+      // ---------------- 7. 통합 구글 로그인 / 로그아웃 ----------------
       window.signInFirebaseRealtimeGoogle = async function () {
         if (!fbAuth) {
           if (typeof showToast === 'function') showToast('실시간 동기화 준비 중입니다. 잠시 후 다시 눌러주세요.');
@@ -33782,152 +33784,184 @@
         if (typeof showToast === 'function') showToast('로그아웃되었습니다.');
       };
 
-      // ---------------- 8. 프로필 모달 & [시작] 메뉴 상단 로그인 상태 완벽 통합 ----------------
-      function findOrCreateProfileGoogleCard() {
+      // ---------------- 8. 프로필 모달 단일 구글 카드 통합 (옛날 드라이브 카드 완벽 숨김) ----------------
+      function ensureSingleProfileAuthCard() {
         const modal = document.getElementById('profile-account-modal');
         if (!modal) return null;
 
-        const marked = modal.querySelector('[data-fb-unified-auth-card="1"]');
-        if (marked) return marked;
-
         const win = modal.querySelector('.os-window') || modal;
-        const direct = win.querySelector('#profile-google-section, #profile-cloud-section, #profile-auth-box');
-        if (direct && !(direct.textContent || '').includes('내 컴퓨터 프로필 꾸미기')) {
-          direct.dataset.fbUnifiedAuthCard = '1';
-          return direct;
-        }
 
-        const candidates = Array.from(win.querySelectorAll('.cozy-card, .cozy-sub-card, .rounded-2xl, .rounded-xl'));
-        const found = candidates.find((el) => {
-          if (el === win) return false;
+        // 1) '내 컴퓨터 프로필 꾸미기' 카드 위치 찾기
+        const allCards = Array.from(win.querySelectorAll('.cozy-card, .rounded-2xl'));
+        const decorCard = allCards.find((el) => {
+          if (el === win || el.dataset.fbUnifiedAuthCard === '1') return false;
           const txt = el.textContent || '';
-          if (txt.includes('내 컴퓨터 프로필 꾸미기')) return false;
-          return (
-            txt.includes('구글 드라이브') ||
-            txt.includes('지금 백업') ||
-            txt.includes('드라이브에서 불러오기') ||
-            txt.includes('Google 로그인') ||
-            txt.includes('구글 로그인') ||
-            txt.includes('동기화 ON')
-          );
+          return txt.includes('내 컴퓨터 프로필 꾸미기') && !txt.includes('지금 백업');
         });
 
-        if (found) {
-          let target = found;
-          while (target && target.parentElement && target.parentElement !== win) {
-            if ((target.parentElement.textContent || '').includes('내 컴퓨터 프로필 꾸미기')) break;
-            target = target.parentElement;
-          }
-          if (!(target.textContent || '').includes('내 컴퓨터 프로필 꾸미기')) {
-            target.dataset.fbUnifiedAuthCard = '1';
-            return target;
-          }
+        const hostParent = decorCard ? decorCard.parentElement : win;
+
+        // 2) 옛날 구글 드라이브 백업 카드(동기화 ON / 지금 백업 / 드라이브에서 불러오기 등)는 전부 숨김 처리!
+        if (decorCard && hostParent) {
+          let passedDecor = false;
+          Array.from(hostParent.children).forEach((child) => {
+            if (child === decorCard) {
+              passedDecor = true;
+              return;
+            }
+            if (!passedDecor) return;
+            if (child.dataset.fbUnifiedAuthCard === '1') return;
+            child.style.setProperty('display', 'none', 'important');
+          });
         }
 
-        // 기존 구글 카드를 못 찾더라도 '내 컴퓨터 프로필 꾸미기'는 절대 건드리지 않고 맨 아래에 새 카드 생성
-        const fallbackCard = document.createElement('div');
-        fallbackCard.dataset.fbUnifiedAuthCard = '1';
-        fallbackCard.className = 'cozy-card rounded-2xl p-4 mt-3';
-        win.appendChild(fallbackCard);
-        return fallbackCard;
+        Array.from(win.querySelectorAll('.cozy-card, .rounded-2xl, div')).forEach((el) => {
+          if (el === win || el === hostParent || el === decorCard) return;
+          if (el.dataset.fbUnifiedAuthCard === '1') return;
+          if (el.contains(decorCard)) return;
+          if (decorCard && decorCard.contains(el)) return;
+          const txt = el.textContent || '';
+          if (
+            txt.includes('지금 백업') ||
+            txt.includes('드라이브에서 불러오기') ||
+            txt.includes('구글 드라이브 자동 저장') ||
+            txt.includes('마지막 자동 백업')
+          ) {
+            let box = el;
+            while (box.parentElement && box.parentElement !== hostParent && box.parentElement !== win) {
+              if (box.parentElement.contains(decorCard)) break;
+              box = box.parentElement;
+            }
+            if (box.dataset.fbUnifiedAuthCard !== '1') {
+              box.style.setProperty('display', 'none', 'important');
+            }
+          }
+        });
+
+        // 3) 중복 생성된 통합 카드가 있다면 1개만 남기고 정리
+        const existingUnified = Array.from(modal.querySelectorAll('[data-fb-unified-auth-card="1"]'));
+        let card = existingUnified[0] || null;
+        existingUnified.slice(1).forEach((dup) => dup.remove());
+
+        if (!card) {
+          card = document.createElement('div');
+          card.dataset.fbUnifiedAuthCard = '1';
+          card.className = 'cozy-card rounded-2xl p-4';
+        }
+
+        if (decorCard && card.previousElementSibling !== decorCard) {
+          decorCard.insertAdjacentElement('afterend', card);
+        } else if (!card.parentElement) {
+          hostParent.appendChild(card);
+        }
+
+        card.style.removeProperty('display');
+        return card;
       }
 
       function renderUnifiedProfileAuthCard() {
-        document.getElementById('firebase-realtime-sync-card')?.remove();
+        if (isRenderingAuthCard) return;
+        isRenderingAuthCard = true;
+        try {
+          document.getElementById('firebase-realtime-sync-card')?.remove();
 
-        const modal = document.getElementById('profile-account-modal');
-        if (!modal) return;
+          const modal = document.getElementById('profile-account-modal');
+          if (!modal) return;
 
-        Array.from(modal.querySelectorAll('p')).forEach((p) => {
-          if ((p.textContent || '').includes('구글 드라이브 자동 백업')) {
-            p.textContent = '실시간 자동 동기화 · 내 컴퓨터 프로필 꾸미기';
+          Array.from(modal.querySelectorAll('p')).forEach((p) => {
+            if ((p.textContent || '').includes('구글 드라이브 자동 백업')) {
+              p.textContent = '실시간 자동 동기화 · 내 컴퓨터 프로필 꾸미기';
+            }
+          });
+
+          const card = ensureSingleProfileAuthCard();
+          if (!card) return;
+
+          const googleLogoSvg = `
+            <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24">
+              <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/>
+              <path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.615 24 12.255 24z"/>
+              <path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 0 0 0 10.76l3.98-3.09z"/>
+              <path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.64 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"/>
+            </svg>
+          `;
+
+          if (!currentFbUser) {
+            card.innerHTML = `
+              <div class="space-y-3">
+                <div class="flex items-center gap-2.5">
+                  ${googleLogoSvg}
+                  <div class="min-w-0 flex-1">
+                    <p class="text-sm font-bold">Google 계정으로 실시간 동기화</p>
+                    <p class="text-[11px] mt-0.5" style="color: var(--ink-soft);">
+                      한 번 로그인하면 폰 · 회사 · 집 PC에서 0.3초 만에 자동 반영돼요.
+                    </p>
+                  </div>
+                </div>
+                <button type="button" onclick="signInFirebaseRealtimeGoogle()"
+                        class="w-full py-2.5 px-4 rounded-xl cozy-btn accent-btn text-xs sm:text-sm font-bold flex items-center justify-center gap-2">
+                  <span>⚡ Google 로그인하고 실시간 동기화 켜기</span>
+                </button>
+              </div>
+            `;
+            return;
           }
-        });
 
-        const card = findOrCreateProfileGoogleCard();
-        if (!card) return;
+          const badgeStyles = {
+            live: { bg: '#D1FAE5', fg: '#047857', label: '실시간 ON' },
+            saving: { bg: '#FEF3C7', fg: '#B45309', label: '반영 중...' },
+            connecting: { bg: '#DBEAFE', fg: '#1D4ED8', label: '연결 중...' },
+            error: { bg: '#FEE2E2', fg: '#B91C1C', label: '재연결 필요' },
+            off: { bg: '#F3F4F6', fg: '#4B5563', label: '연결 해제' }
+          };
+          const b = badgeStyles[currentSyncMode] || badgeStyles.live;
 
-        const googleLogoSvg = `
-          <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24">
-            <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/>
-            <path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.615 24 12.255 24z"/>
-            <path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 0 0 0 10.76l3.98-3.09z"/>
-            <path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.64 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"/>
-          </svg>
-        `;
-
-        if (!currentFbUser) {
           card.innerHTML = `
             <div class="space-y-3">
-              <div class="flex items-center gap-2.5">
-                ${googleLogoSvg}
-                <div class="min-w-0 flex-1">
-                  <p class="text-sm font-bold">Google 계정으로 실시간 동기화</p>
-                  <p class="text-[11px] mt-0.5" style="color: var(--ink-soft);">
-                    한 번 로그인하면 폰 · 회사 · 집 PC에서 0.3초 만에 자동 반영돼요.
-                  </p>
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2.5 min-w-0">
+                  ${googleLogoSvg}
+                  <div class="min-w-0">
+                    <p class="text-sm font-bold truncate">${esc(currentFbUser.email || currentFbUser.displayName || 'Google 계정')}</p>
+                    <p class="text-[11px] mt-0.5 tabular-nums" style="color: var(--ink-soft);">
+                      ⚡ ${lastSyncTimeText ? `최근 자동 반영: ${esc(lastSyncTimeText)}` : '모든 기기 실시간 연동 중'}
+                    </p>
+                  </div>
                 </div>
+                <span class="px-2.5 py-1 rounded-full text-[11px] font-bold shrink-0"
+                      style="background-color:${b.bg}; color:${b.fg};">
+                  ${b.label}
+                </span>
               </div>
-              <button type="button" onclick="signInFirebaseRealtimeGoogle()"
-                      class="w-full py-2.5 px-4 rounded-xl cozy-btn accent-btn text-xs sm:text-sm font-bold flex items-center justify-center gap-2">
-                <span>⚡ Google 로그인하고 실시간 동기화 켜기</span>
-              </button>
+
+              <div class="p-2.5 rounded-xl cozy-sub-card text-[11px] leading-relaxed" style="color: var(--ink-mid);">
+                ✨ <b>실시간 자동 반영 활성화됨</b> — 별도 백업 버튼 없이 수정 즉시 모든 기기에 반영되며, 사진은 자동 압축 후 개인 구글 드라이브에 안전하게 저장됩니다.
+              </div>
+
+              <div class="flex items-center justify-between gap-2 pt-0.5">
+                <button type="button" onclick="forceSyncRealtimeNow()"
+                        class="px-3 py-1.5 rounded-xl cozy-btn text-xs font-bold">
+                  🔄 지금 상태 확인
+                </button>
+                <button type="button" onclick="signOutFirebaseRealtimeGoogle()"
+                        class="px-3.5 py-1.5 rounded-xl cozy-btn text-xs font-bold text-rose-500">
+                  로그아웃
+                </button>
+              </div>
             </div>
           `;
-          return;
+        } finally {
+          isRenderingAuthCard = false;
         }
-
-        const badgeStyles = {
-          live: { bg: '#D1FAE5', fg: '#047857', label: '실시간 ON' },
-          saving: { bg: '#FEF3C7', fg: '#B45309', label: '반영 중...' },
-          connecting: { bg: '#DBEAFE', fg: '#1D4ED8', label: '연결 중...' },
-          error: { bg: '#FEE2E2', fg: '#B91C1C', label: '재연결 필요' },
-          off: { bg: '#F3F4F6', fg: '#4B5563', label: '연결 해제' }
-        };
-        const b = badgeStyles[currentSyncMode] || badgeStyles.live;
-
-        card.innerHTML = `
-          <div class="space-y-3">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2.5 min-w-0">
-                ${googleLogoSvg}
-                <div class="min-w-0">
-                  <p class="text-sm font-bold truncate">${esc(currentFbUser.email || currentFbUser.displayName || 'Google 계정')}</p>
-                  <p class="text-[11px] mt-0.5 tabular-nums" style="color: var(--ink-soft);">
-                    ⚡ ${lastSyncTimeText ? `최근 자동 반영: ${esc(lastSyncTimeText)}` : '모든 기기 실시간 연동 중'}
-                  </p>
-                </div>
-              </div>
-              <span class="px-2.5 py-1 rounded-full text-[11px] font-bold shrink-0"
-                    style="background-color:${b.bg}; color:${b.fg};">
-                ${b.label}
-              </span>
-            </div>
-
-            <div class="p-2.5 rounded-xl cozy-sub-card text-[11px] leading-relaxed" style="color: var(--ink-mid);">
-              ✨ <b>실시간 자동 반영 활성화됨</b> — 별도 백업 버튼 없이 수정 즉시 모든 기기에 반영되며, 사진은 자동 압축 후 개인 구글 드라이브에 안전하게 저장됩니다.
-            </div>
-
-            <div class="flex items-center justify-between gap-2 pt-0.5">
-              <button type="button" onclick="forceSyncRealtimeNow()"
-                      class="px-3 py-1.5 rounded-xl cozy-btn text-xs font-bold">
-                🔄 지금 상태 확인
-              </button>
-              <button type="button" onclick="signOutFirebaseRealtimeGoogle()"
-                      class="px-3.5 py-1.5 rounded-xl cozy-btn text-xs font-bold text-rose-500">
-                로그아웃
-              </button>
-            </div>
-          </div>
-        `;
       }
 
-      // ⭐ [v2.3 수정] 무한 루프 없이 [시작] 메뉴 상단 프로필 버튼 상태를 Firebase 로그인과 일치시킴
+      // ⭐ [시작] 메뉴 상단 프로필: '⚡ 실시간' 알약 버튼 제거 + 미로그인 문구만 내 프로필로 표시
       function syncStartProfileButtonStatus() {
         if (isSyncingStartBtn) return;
         isSyncingStartBtn = true;
         try {
           document.getElementById('firebase-realtime-sync-card')?.remove();
+          document.getElementById('start-profile-live-badge')?.remove();
 
           if (typeof googleCloudRuntime !== 'undefined' && googleCloudRuntime && currentFbUser) {
             googleCloudRuntime.user = {
@@ -33942,6 +33976,7 @@
 
           const startBtn = document.getElementById('start-profile-btn');
           if (!startBtn) return;
+          startBtn.querySelector('#start-profile-live-badge')?.remove();
 
           if (currentFbUser) {
             const displayName = (typeof state !== 'undefined' && state?.profile?.name)
@@ -33949,7 +33984,7 @@
               : (currentFbUser.displayName || currentFbUser.email || '내 컴퓨터');
             const subText = (typeof state !== 'undefined' && state?.profile?.bio)
               ? state.profile.bio
-              : (currentFbUser.email || '⚡ 실시간 자동 동기화 중');
+              : (currentFbUser.email || '');
 
             const walker = document.createTreeWalker(startBtn, NodeFilter.SHOW_TEXT, null);
             const nodes = [];
@@ -33965,24 +34000,6 @@
                 if (n.nodeValue !== nextVal) n.nodeValue = nextVal;
               }
             });
-
-            let badge = startBtn.querySelector('#start-profile-live-badge');
-            if (!badge) {
-              badge = document.createElement('span');
-              badge.id = 'start-profile-live-badge';
-              badge.className = 'ml-auto px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0';
-              startBtn.appendChild(badge);
-            }
-            const isSaving = currentSyncMode === 'saving';
-            const isConnecting = currentSyncMode === 'connecting';
-            const nextText = isSaving ? '반영 중' : (isConnecting ? '연결 중' : '⚡ 실시간');
-            const nextBg = isSaving ? '#FEF3C7' : (isConnecting ? '#DBEAFE' : '#D1FAE5');
-            const nextFg = isSaving ? '#B45309' : (isConnecting ? '#1D4ED8' : '#047857');
-            if (badge.textContent !== nextText) badge.textContent = nextText;
-            if (badge.style.backgroundColor !== nextBg) badge.style.backgroundColor = nextBg;
-            if (badge.style.color !== nextFg) badge.style.color = nextFg;
-          } else {
-            startBtn.querySelector('#start-profile-live-badge')?.remove();
           }
         } finally {
           isSyncingStartBtn = false;
@@ -34062,6 +34079,14 @@
           new MutationObserver(() => {
             if (currentFbUser && !isSyncingStartBtn) syncStartProfileButtonStatus();
           }).observe(startBtn, { childList: true, subtree: true });
+        }
+
+        // 프로필 모달 안에서 옛날 드라이브 카드가 뒤늦게 렌더링되어도 즉시 숨김
+        const profileModal = document.getElementById('profile-account-modal');
+        if (profileModal) {
+          new MutationObserver(() => {
+            if (!isRenderingAuthCard) ensureSingleProfileAuthCard();
+          }).observe(profileModal, { childList: true, subtree: true });
         }
 
         if (!FIREBASE_CONFIG.apiKey || FIREBASE_CONFIG.apiKey.includes('여기에_')) {
