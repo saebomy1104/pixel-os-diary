@@ -34021,6 +34021,25 @@
       }
     })();
 
+    // ==================== [입력칸 패치] 맞춤법 빨간 물결 밑줄 전체 비활성화 ====================
+    (function disableAllSpellcheckRedLines() {
+      document.documentElement.setAttribute('spellcheck', 'false');
+      if (document.body) document.body.setAttribute('spellcheck', 'false');
+
+      function applyNoSpellcheck(el) {
+        if (!el || el.nodeType !== 1) return;
+        if (el.matches('input, textarea, [contenteditable="true"]')) {
+          el.setAttribute('spellcheck', 'false');
+          el.setAttribute('autocorrect', 'off');
+          el.setAttribute('autocapitalize', 'off');
+        }
+      }
+
+      document.querySelectorAll('input, textarea, [contenteditable="true"]').forEach(applyNoSpellcheck);
+
+      // 탭 전환이나 모달 열림으로 새로 그려지는 메모칸도 클릭·포커스 즉시 밑줄 차단
+      document.addEventListener('focusin', (e) => applyNoSpellcheck(e.target), true);
+    })();
 
 
   </script>
