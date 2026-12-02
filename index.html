@@ -33297,7 +33297,7 @@
       else bootMultiDayPatch();
     })();
 
-    // ==================== [하이브리드 실시간 동기화 패치 v2.8] 시작메뉴 프로필바 · 테마색상 · 사진압축 완벽 동기화 ====================
+    // ==================== [실시간 하이브리드 패치 v3.0] 텍스트=Firebase + 사진=구글드라이브(Worker 자동연장) ====================
     (function applyFirebaseRealtimeHybridSyncPatch() {
       const FIREBASE_CONFIG = {
         apiKey: "AIzaSyCTmJkv8B7RncBNQW8hRcyQrsOVcy4OdhY",
@@ -33309,14 +33309,15 @@
         measurementId: "G-FC2XKCMHXL"
       };
 
-      const PHOTO_MAX_SIDE = 1280;
+      const WORKER_URL = 'https://diary-auth.saebomy961104.workers.dev';
+      const DRIVE_REFRESH_KEY = 'cozy_google_refresh_token_v1';
+      const DRIVE_ACCESS_CACHE_KEY = 'cozy_hybrid_drive_token_v1';
+      const PHOTO_MAX_SIDE = 1080;
       const PHOTO_QUALITY = 0.78;
       const CLIENT_ID = 'dev_' + Math.random().toString(36).slice(2, 10);
       const PHOTO_CACHE_DB = 'CozyDrivePhotoCacheDB_v1';
       const PHOTO_CACHE_STORE = 'photos';
-      const DRIVE_TOKEN_KEY = 'cozy_hybrid_drive_token_v1';
 
-      // 개별 문서로 분리해 관리하는 대용량 데이터 키 목록 (이외의 모든 테마·색상·설정 키는 theme_all 모듈로 자동 포함!)
       const DEDICATED_STATE_KEYS = new Set([
         'daily', 'events', 'budget', 'fxWallet', 'wish', 'hobbyTrade',
         'preorderBoard', 'study', 'culture', 'health', 'gourmet',
@@ -33328,14 +33329,31 @@
       let fbDb = null;
       let currentFbUser = null;
       let unsubModules = null;
+      let unsubDriveAuth = null;
       let isApplyingRemote = false;
       let initialSyncReady = false;
       let userInteracted = false;
       let isRenderingAuthCard = false;
       let pushTimer = null;
+      let autoRefreshTimer = null;
       let photoCacheDbPromise = null;
       let currentSyncMode = 'off';
       let lastSyncTimeText = '';
+
+      // 구글 드라이브 자동 연장 토큰 런타임
+      let driveAccessToken = '';
+      let driveAccessExpiresAt = 0;
+      let driveRefreshToken = '';
+      let driveRefreshInFlight = null;
+
+      try {
+        driveRefreshToken = localStorage.getItem(DRIVE_REFRESH_KEY) || '';
+        const cachedTok = JSON.parse(sessionStorage.getItem(DRIVE_ACCESS_CACHE_KEY) || 'null');
+        if (cachedTok?.token && Date.now() < Number(cachedTok.expiresAt || 0) - 60000) {
+          driveAccessToken = cachedTok.token;
+          driveAccessExpiresAt = Number(cachedTok.expiresAt);
+        }
+      } catch (e) {}
 
       const bootProfileObj = typeof ensureProfileState === 'function'
         ? ensureProfileState()
@@ -33347,7 +33365,8 @@
       );
 
       const lastModuleHashes = new Map();
-      const photoBlobUrlMap = new Map();
+      const refToBlobUrl = new Map();
+      const blobUrlToRef = new Map();
       const photoFetchInFlight = new Map();
 
       const markInteracted = () => { userInteracted = true; };
@@ -33362,6 +33381,19 @@
         const d = new Date();
         const pad = (n) => String(n).padStart(2, '0');
         return `${d.getFullYear()}.${pad(d.getMonth() + 1)}.${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      }
+
+      function getGoogleClientId() {
+        if (typeof COMMERCIAL_AUTH_CONFIG !== 'undefined' && COMMERCIAL_AUTH_CONFIG?.GOOGLE_CLIENT_ID) {
+          return COMMERCIAL_AUTH_CONFIG.GOOGLE_CLIENT_ID;
+        }
+        try {
+          if (typeof OAUTH_DEV_CONFIG_KEY !== 'undefined') {
+            const devCfg = JSON.parse(localStorage.getItem(OAUTH_DEV_CONFIG_KEY) || 'null');
+            if (devCfg?.googleClientId) return devCfg.googleClientId;
+          }
+        } catch (e) {}
+        return window.GOOGLE_CLIENT_ID || '';
       }
 
       function injectMobileSafeStyles() {
@@ -33395,7 +33427,6 @@
         return p;
       }
 
-      // [시작] 메뉴 상단 프로필 버튼("로그인을 해주세요" → 내 컴퓨터 이름·아바타) 즉시 갱신
       function syncNativeProfileBarUI() {
         const p = getAppProfileRef();
         if (currentFbUser) {
@@ -33412,7 +33443,6 @@
           if (typeof saveProfileState === 'function') {
             try { saveProfileState(); } catch (e) {}
           }
-          // index.html 내부에서 #start-profile-btn을 렌더링하는 네이티브 함수 자동 호출
           Object.keys(window).forEach((fnName) => {
             if (/Modal|Login|Logout|Conflict|Patch/i.test(fnName)) return;
             if (!/^(render|update|sync|refresh).*(Profile|StartMenu)/i.test(fnName)) return;
@@ -33421,8 +33451,6 @@
               try { fn(); } catch (e) {}
             }
           });
-
-          // updateProfileTextLive를 통해 본체 프로필 저장소 및 상단 텍스트 동기화 보장
           if (currentFbUser && typeof updateProfileTextLive === 'function') {
             try { updateProfileTextLive('computerName', p.computerName || '내 컴퓨터'); } catch (e) {}
           }
@@ -33431,7 +33459,6 @@
         }
       }
 
-      // 테마 색상 · 커스텀 팔레트 · 배경 패턴 · 폰트를 즉시 CSS 화면에 반영
       function applyAllThemeAndVisualsToDOM() {
         const prevFlag = isApplyingRemote;
         isApplyingRemote = true;
@@ -33444,27 +33471,18 @@
           let calledAny = false;
           directThemeFns.forEach((fnName) => {
             if (typeof window[fnName] === 'function') {
-              try {
-                window[fnName]();
-                calledAny = true;
-              } catch (e) {}
+              try { window[fnName](); calledAny = true; } catch (e) {}
             }
           });
-
-          // index.html 내부에서 CSS 변수(--accent, --paper-card 등)를 세팅하는 0인자 테마 함수 탐색 호출
           Object.keys(window).forEach((fnName) => {
             if (directThemeFns.includes(fnName)) return;
             if (/Modal|Patch|Upload|Delete|Reset|Toggle/i.test(fnName)) return;
             if (!/^(apply|update|render|sync).*(Theme|Palette|Wallpaper|Appearance|Color|Font)/i.test(fnName)) return;
             const fn = window[fnName];
             if (typeof fn === 'function' && fn.length === 0) {
-              try {
-                fn();
-                calledAny = true;
-              } catch (e) {}
+              try { fn(); calledAny = true; } catch (e) {}
             }
           });
-
           if (!calledAny && typeof window.setTheme === 'function' && state?.theme) {
             try { window.setTheme(state.theme); } catch (e) {}
           }
@@ -33473,7 +33491,7 @@
         }
       }
 
-      // ---------------- 2. Firebase SDK 로드 ----------------
+      // ---------------- 2. Firebase & Google GIS SDK 로드 ----------------
       function loadScriptOnce(src) {
         return new Promise((resolve, reject) => {
           if (document.querySelector(`script[src="${src}"]`)) return resolve();
@@ -33494,7 +33512,164 @@
         return true;
       }
 
-      // ---------------- 3. 로컬 사진 캐시 & 드라이브 압축 업로드 ----------------
+      async function ensureGoogleGisReady() {
+        if (window.google?.accounts?.oauth2?.initCodeClient) return true;
+        await loadScriptOnce('https://accounts.google.com/gsi/client');
+        return Boolean(window.google?.accounts?.oauth2?.initCodeClient);
+      }
+
+      // ---------------- 3. Cloudflare Worker 기반 구글 드라이브 토큰 자동 연장 ----------------
+      function saveDriveAccessTokenLocal(token, expiresInSec) {
+        const sec = Math.max(120, Number(expiresInSec) || 3599);
+        driveAccessToken = token || '';
+        driveAccessExpiresAt = token ? (Date.now() + (sec - 60) * 1000) : 0;
+        try {
+          if (token) {
+            sessionStorage.setItem(DRIVE_ACCESS_CACHE_KEY, JSON.stringify({
+              token: driveAccessToken,
+              expiresAt: driveAccessExpiresAt
+            }));
+          } else {
+            sessionStorage.removeItem(DRIVE_ACCESS_CACHE_KEY);
+          }
+        } catch (e) {}
+
+        if (autoRefreshTimer) clearTimeout(autoRefreshTimer);
+        if (token && driveRefreshToken) {
+          const delayMs = Math.max(60000, (sec - 300) * 1000);
+          autoRefreshTimer = setTimeout(() => {
+            ensureValidDriveAccessToken(true);
+          }, delayMs);
+        }
+      }
+
+      async function saveDriveRefreshTokenAll(rt, syncToCloud = true) {
+        driveRefreshToken = rt || '';
+        try {
+          if (rt) localStorage.setItem(DRIVE_REFRESH_KEY, rt);
+          else localStorage.removeItem(DRIVE_REFRESH_KEY);
+        } catch (e) {}
+
+        if (syncToCloud && fbDb && currentFbUser) {
+          try {
+            await fbDb.collection('users').doc(currentFbUser.uid)
+              .collection('private').doc('driveAuth')
+              .set({
+                refreshToken: rt || '',
+                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+              }, { merge: true });
+          } catch (e) {}
+        }
+        renderFirebaseAuthSlot();
+      }
+
+      async function ensureValidDriveAccessToken(forceRefresh = false) {
+        if (!forceRefresh && driveAccessToken && Date.now() < driveAccessExpiresAt - 90000) {
+          return driveAccessToken;
+        }
+
+        // 로컬에 없으면 Firebase 내 계정 보안 문서에서 자동 조회 (PC에서 1회 연결 시 모바일 자동 상속)
+        if (!driveRefreshToken && fbDb && currentFbUser) {
+          try {
+            const snap = await fbDb.collection('users').doc(currentFbUser.uid)
+              .collection('private').doc('driveAuth').get();
+            const cloudRt = snap.exists ? (snap.data()?.refreshToken || '') : '';
+            if (cloudRt) {
+              driveRefreshToken = cloudRt;
+              try { localStorage.setItem(DRIVE_REFRESH_KEY, cloudRt); } catch (e) {}
+            }
+          } catch (e) {}
+        }
+
+        if (!driveRefreshToken) return '';
+        if (driveRefreshInFlight) return driveRefreshInFlight;
+
+        driveRefreshInFlight = (async () => {
+          try {
+            const res = await fetch(`${WORKER_URL}/refresh`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ refresh_token: driveRefreshToken })
+            });
+            const data = await res.json();
+            if (data && data.access_token) {
+              if (data.refresh_token) {
+                await saveDriveRefreshTokenAll(data.refresh_token, true);
+              }
+              saveDriveAccessTokenLocal(data.access_token, data.expires_in || 3599);
+              return data.access_token;
+            }
+            if (data && data.error === 'invalid_grant') {
+              saveDriveAccessTokenLocal('', 0);
+              await saveDriveRefreshTokenAll('', true);
+            }
+          } catch (e) {
+            console.error('[Drive Worker Refresh Error]', e);
+          }
+          return '';
+        })().finally(() => {
+          driveRefreshInFlight = null;
+          renderFirebaseAuthSlot();
+        });
+
+        return driveRefreshInFlight;
+      }
+
+      // 최초 1회 구글 드라이브 사진 저장소 연결 (팝업 1번 → 영구 자동 연장 등록)
+      window.connectGoogleDriveForPhotos = async function () {
+        const clientId = getGoogleClientId();
+        if (!clientId) {
+          if (typeof showToast === 'function') showToast('Google Client ID가 설정되어 있지 않습니다.');
+          return;
+        }
+        const ok = await ensureGoogleGisReady();
+        if (!ok) {
+          if (typeof showToast === 'function') showToast('구글 인증 스크립트를 불러오지 못했습니다.');
+          return;
+        }
+
+        const codeClient = window.google.accounts.oauth2.initCodeClient({
+          client_id: clientId,
+          scope: 'https://www.googleapis.com/auth/drive.appdata',
+          ux_mode: 'popup',
+          access_type: 'offline',
+          prompt: 'consent',
+          callback: async (resp) => {
+            if (!resp || !resp.code) return;
+            try {
+              const res = await fetch(`${WORKER_URL}/auth`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ code: resp.code })
+              });
+              const data = await res.json();
+              if (data && data.access_token) {
+                saveDriveAccessTokenLocal(data.access_token, data.expires_in || 3599);
+                if (data.refresh_token) {
+                  await saveDriveRefreshTokenAll(data.refresh_token, true);
+                }
+                renderFirebaseAuthSlot();
+                // 깨져있던 기존 드라이브 사진 즉시 재로딩 + 새 사진 동기화
+                hydratePhotoRefsInMemory(state, () => scheduleUIRefresh(false));
+                if (currentFbUser && initialSyncReady) {
+                  await pushChangedModulesToFirestore(true);
+                }
+                if (typeof showToast === 'function') {
+                  showToast('☁️ 구글 드라이브 사진 자동 연장이 연결되었습니다! (PC·모바일 자동 적용)');
+                }
+              } else {
+                if (typeof showToast === 'function') showToast('드라이브 인증 오류: ' + (data?.error || '확인 필요'));
+              }
+            } catch (e) {
+              if (typeof showToast === 'function') showToast('Cloudflare Worker 서버 연결에 실패했습니다.');
+            }
+          }
+        });
+
+        codeClient.requestCode();
+      };
+
+      // ---------------- 4. 로컬 사진 캐시(IndexedDB) & 구글 드라이브 사진 업/다운로드 ----------------
       function openPhotoCacheDB() {
         if (photoCacheDbPromise) return photoCacheDbPromise;
         photoCacheDbPromise = new Promise((resolve, reject) => {
@@ -33509,24 +33684,26 @@
         return photoCacheDbPromise;
       }
 
-      async function cachePhotoBlob(fileId, blob) {
+      async function cachePhotoBlob(cacheKey, blob) {
+        if (!cacheKey || !blob) return;
         try {
           const db = await openPhotoCacheDB();
           await new Promise((resolve, reject) => {
             const tx = db.transaction(PHOTO_CACHE_STORE, 'readwrite');
-            tx.objectStore(PHOTO_CACHE_STORE).put(blob, fileId);
+            tx.objectStore(PHOTO_CACHE_STORE).put(blob, cacheKey);
             tx.oncomplete = () => resolve(true);
             tx.onerror = () => reject(tx.error);
           });
         } catch (e) {}
       }
 
-      async function getCachedPhotoBlob(fileId) {
+      async function getCachedPhotoBlob(cacheKey) {
+        if (!cacheKey) return null;
         try {
           const db = await openPhotoCacheDB();
           return await new Promise((resolve, reject) => {
             const tx = db.transaction(PHOTO_CACHE_STORE, 'readonly');
-            const req = tx.objectStore(PHOTO_CACHE_STORE).get(fileId);
+            const req = tx.objectStore(PHOTO_CACHE_STORE).get(cacheKey);
             req.onsuccess = () => resolve(req.result || null);
             req.onerror = () => reject(req.error);
           });
@@ -33535,45 +33712,13 @@
         }
       }
 
-      function saveDriveToken(token, expiresInSec = 3500) {
-        if (!token) return;
-        const payload = { token, expiresAt: Date.now() + Math.max(60, expiresInSec - 120) * 1000 };
-        try { sessionStorage.setItem(DRIVE_TOKEN_KEY, JSON.stringify(payload)); } catch (e) {}
-        if (typeof googleCloudRuntime !== 'undefined' && googleCloudRuntime) {
-          googleCloudRuntime.accessToken = token;
-          googleCloudRuntime.expiresAt = payload.expiresAt;
-        }
-      }
-
-      async function getValidDriveToken() {
-        if (typeof googleCloudRuntime !== 'undefined' && googleCloudRuntime?.accessToken) {
-          if (!googleCloudRuntime.expiresAt || Date.now() < googleCloudRuntime.expiresAt - 60000) {
-            return googleCloudRuntime.accessToken;
-          }
-        }
-        try {
-          const raw = sessionStorage.getItem(DRIVE_TOKEN_KEY);
-          if (raw) {
-            const parsed = JSON.parse(raw);
-            if (parsed.token && Date.now() < parsed.expiresAt) return parsed.token;
-          }
-        } catch (e) {}
-        try {
-          const rt = localStorage.getItem('cozy_google_refresh_token_v1');
-          if (rt) {
-            const res = await fetch('https://diary-auth.saebomy961104.workers.dev/refresh', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ refresh_token: rt })
-            });
-            const data = await res.json();
-            if (data?.access_token) {
-              saveDriveToken(data.access_token, data.expires_in || 3599);
-              return data.access_token;
-            }
-          }
-        } catch (e) {}
-        return '';
+      function registerBlobMapping(refStr, blob) {
+        if (!refStr || !blob) return '';
+        if (refToBlobUrl.has(refStr)) return refToBlobUrl.get(refStr);
+        const objUrl = URL.createObjectURL(blob);
+        refToBlobUrl.set(refStr, objUrl);
+        blobUrlToRef.set(objUrl, refStr);
+        return objUrl;
       }
 
       function compressDataUrlToBlob(dataUrl, maxSide = PHOTO_MAX_SIDE, quality = PHOTO_QUALITY) {
@@ -33610,79 +33755,126 @@
         });
       }
 
-      async function uploadCompressedPhotoToDrive(dataUrl) {
-        const token = await getValidDriveToken();
-        if (!token) return null;
-
-        const blob = await compressDataUrlToBlob(dataUrl);
-        if (!blob) return null;
-
-        const ext = blob.type === 'image/webp' ? 'webp' : 'jpg';
-        const metadata = {
-          name: `cozy_img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.${ext}`,
-          parents: ['appDataFolder']
-        };
-
-        const form = new FormData();
-        form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
-        form.append('file', blob);
-
+      async function dataUrlToBlob(dataUrl) {
         try {
-          const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${token}` },
-            body: form
-          });
-          if (!res.ok) return null;
-          const json = await res.json();
-          if (json?.id) {
-            await cachePhotoBlob(json.id, blob);
-            const objUrl = URL.createObjectURL(blob);
-            photoBlobUrlMap.set(json.id, objUrl);
-            return `gdrive://${json.id}`;
-          }
-        } catch (e) {}
-        return null;
+          const res = await fetch(dataUrl);
+          return await res.blob();
+        } catch (e) {
+          return null;
+        }
       }
 
-      async function resolveGdrivePhotoUrl(fileId) {
-        if (!fileId) return '';
-        if (photoBlobUrlMap.has(fileId)) return photoBlobUrlMap.get(fileId);
-        if (photoFetchInFlight.has(fileId)) return photoFetchInFlight.get(fileId);
+      // 압축된 사진을 개인 구글 드라이브(appDataFolder)에 업로드 (서버비 0원!)
+      async function uploadBlobToGoogleDrive(blob) {
+        let token = await ensureValidDriveAccessToken(false);
+        if (!token) return null;
+
+        const doUpload = async (bearer) => {
+          const metadata = {
+            name: `cozy_photo_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.webp`,
+            parents: ['appDataFolder']
+          };
+          const form = new FormData();
+          form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+          form.append('file', blob);
+          return fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${bearer}` },
+            body: form
+          });
+        };
+
+        try {
+          let res = await doUpload(token);
+          if (res.status === 401) {
+            token = await ensureValidDriveAccessToken(true);
+            if (!token) return null;
+            res = await doUpload(token);
+          }
+          if (!res.ok) return null;
+          const data = await res.json();
+          if (!data?.id) return null;
+
+          const refStr = `gdrive://${data.id}`;
+          await cachePhotoBlob(data.id, blob);
+          registerBlobMapping(refStr, blob);
+          return refStr;
+        } catch (e) {
+          console.error('[Drive Photo Upload Error]', e);
+          return null;
+        }
+      }
+
+      // gdrive:// (메인) 및 fbphoto:// (이전 버전 호환) 참조를 blob: URL로 복원
+      async function resolvePhotoRefToBlobUrl(refStr) {
+        if (!refStr) return '';
+        if (refToBlobUrl.has(refStr)) return refToBlobUrl.get(refStr);
+        if (photoFetchInFlight.has(refStr)) return photoFetchInFlight.get(refStr);
 
         const job = (async () => {
-          const cached = await getCachedPhotoBlob(fileId);
-          if (cached) {
-            const url = URL.createObjectURL(cached);
-            photoBlobUrlMap.set(fileId, url);
-            return url;
-          }
-          const token = await getValidDriveToken();
-          if (!token) return '';
           try {
-            const res = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
-              headers: { Authorization: `Bearer ${token}` }
-            });
-            if (!res.ok) return '';
-            const blob = await res.blob();
-            await cachePhotoBlob(fileId, blob);
-            const url = URL.createObjectURL(blob);
-            photoBlobUrlMap.set(fileId, url);
-            return url;
+            if (refStr.startsWith('gdrive://')) {
+              const fid = refStr.slice(9);
+              const cached = await getCachedPhotoBlob(fid);
+              if (cached) return registerBlobMapping(refStr, cached);
+
+              let token = await ensureValidDriveAccessToken(false);
+              if (!token) return '';
+
+              let res = await fetch(`https://www.googleapis.com/drive/v3/files/${fid}?alt=media`, {
+                headers: { Authorization: `Bearer ${token}` }
+              });
+              if (res.status === 401) {
+                token = await ensureValidDriveAccessToken(true);
+                if (!token) return '';
+                res = await fetch(`https://www.googleapis.com/drive/v3/files/${fid}?alt=media`, {
+                  headers: { Authorization: `Bearer ${token}` }
+                });
+              }
+              if (!res.ok) return '';
+              const blob = await res.blob();
+              await cachePhotoBlob(fid, blob);
+              return registerBlobMapping(refStr, blob);
+            }
+
+            // v2.9에서 올라간 fbphoto:// 사진도 깨지지 않게 호환 유지
+            if (refStr.startsWith('fbphoto://')) {
+              const photoId = refStr.slice(10);
+              const cached = await getCachedPhotoBlob(photoId);
+              if (cached) return registerBlobMapping(refStr, cached);
+              if (!fbDb || !currentFbUser) return '';
+
+              const docSnap = await fbDb.collection('users').doc(currentFbUser.uid)
+                .collection('photos').doc(photoId).get();
+              if (!docSnap.exists) return '';
+              const dataUrl = docSnap.data()?.dataUrl || '';
+              if (!dataUrl) return '';
+              const blob = await dataUrlToBlob(dataUrl);
+              if (!blob) return '';
+              await cachePhotoBlob(photoId, blob);
+              return registerBlobMapping(refStr, blob);
+            }
           } catch (e) {
             return '';
           } finally {
-            photoFetchInFlight.delete(fileId);
+            photoFetchInFlight.delete(refStr);
           }
+          return '';
         })();
 
-        photoFetchInFlight.set(fileId, job);
+        photoFetchInFlight.set(refStr, job);
         return job;
       }
 
-      async function replaceBase64PhotosInNode(node, isAvatar = false) {
+      // 업로드 전: 새 사진은 개인 구글 드라이브로 업로드 (미연결 시 안전 압축 폴백)
+      async function prepareNodePhotosForUpload(node, isAvatar = false) {
         if (!node) return node;
         if (typeof node === 'string') {
+          if (node.startsWith('blob:')) {
+            const mapped = blobUrlToRef.get(node);
+            if (mapped) node = mapped;
+          }
+
           if (node.startsWith('data:image/')) {
             if (isAvatar) {
               if (node.length > 90000) {
@@ -33691,92 +33883,107 @@
               }
               return node;
             }
-            const gdriveRef = await uploadCompressedPhotoToDrive(node);
-            if (gdriveRef) return gdriveRef;
-            if (node.length > 140000) {
-              const fallbackBlob = await compressDataUrlToBlob(node, 860, 0.7);
-              if (fallbackBlob) return await blobToDataUrl(fallbackBlob);
+            const blob = await compressDataUrlToBlob(node, PHOTO_MAX_SIDE, PHOTO_QUALITY) || await dataUrlToBlob(node);
+            if (blob) {
+              const gdriveRef = await uploadBlobToGoogleDrive(blob);
+              if (gdriveRef) return gdriveRef;
+              const fallbackDataUrl = await blobToDataUrl(blob);
+              if (fallbackDataUrl && fallbackDataUrl.length < 350000) return fallbackDataUrl;
             }
+            return node;
           }
           return node;
         }
         if (Array.isArray(node)) {
           const out = [];
           for (let i = 0; i < node.length; i++) {
-            out.push(await replaceBase64PhotosInNode(node[i], false));
+            out.push(await prepareNodePhotosForUpload(node[i], false));
           }
           return out;
         }
         if (typeof node === 'object') {
           const out = {};
           for (const k of Object.keys(node)) {
-            out[k] = await replaceBase64PhotosInNode(node[k], k === 'avatar');
+            out[k] = await prepareNodePhotosForUpload(node[k], k === 'avatar');
           }
           return out;
         }
         return node;
       }
 
-      function hydrateGdriveUrlsInMemory(node, onResolved) {
+      function hydratePhotoRefsInMemory(node, onResolved) {
         if (!node || typeof node !== 'object') return;
-        if (Array.isArray(node)) {
-          node.forEach((val, idx) => {
-            if (typeof val === 'string' && val.startsWith('gdrive://')) {
-              const fid = val.slice(9);
-              if (photoBlobUrlMap.has(fid)) {
-                node[idx] = photoBlobUrlMap.get(fid);
-              } else {
-                resolveGdrivePhotoUrl(fid).then((blobUrl) => {
-                  if (blobUrl) {
-                    node[idx] = blobUrl;
-                    onResolved();
-                  }
-                });
-              }
-            } else if (val && typeof val === 'object') {
-              hydrateGdriveUrlsInMemory(val, onResolved);
-            }
-          });
-          return;
-        }
-        for (const k of Object.keys(node)) {
-          const val = node[k];
-          if (typeof val === 'string' && val.startsWith('gdrive://')) {
-            const fid = val.slice(9);
-            if (photoBlobUrlMap.has(fid)) {
-              node[k] = photoBlobUrlMap.get(fid);
+        const handleVal = (container, key, val) => {
+          if (typeof val === 'string' && (val.startsWith('gdrive://') || val.startsWith('fbphoto://'))) {
+            if (refToBlobUrl.has(val)) {
+              container[key] = refToBlobUrl.get(val);
             } else {
-              resolveGdrivePhotoUrl(fid).then((blobUrl) => {
+              resolvePhotoRefToBlobUrl(val).then((blobUrl) => {
                 if (blobUrl) {
-                  node[k] = blobUrl;
+                  container[key] = blobUrl;
+                  document.querySelectorAll('img').forEach((img) => {
+                    if (img.getAttribute('src') === val) img.src = blobUrl;
+                  });
                   onResolved();
                 }
               });
             }
           } else if (val && typeof val === 'object') {
-            hydrateGdriveUrlsInMemory(val, onResolved);
+            hydratePhotoRefsInMemory(val, onResolved);
+          }
+        };
+
+        if (Array.isArray(node)) {
+          for (let i = 0; i < node.length; i++) handleVal(node, i, node[i]);
+        } else {
+          for (const k of Object.keys(node)) handleVal(node, k, node[k]);
+        }
+      }
+
+      function swapBlobUrlsInPlace(node, toRefMode) {
+        if (!node || typeof node !== 'object') return;
+        const map = toRefMode ? blobUrlToRef : refToBlobUrl;
+        if (map.size === 0) return;
+        if (Array.isArray(node)) {
+          for (let i = 0; i < node.length; i++) {
+            const v = node[i];
+            if (typeof v === 'string' && map.has(v)) node[i] = map.get(v);
+            else if (v && typeof v === 'object') swapBlobUrlsInPlace(v, toRefMode);
+          }
+        } else {
+          for (const k of Object.keys(node)) {
+            const v = node[k];
+            if (typeof v === 'string' && map.has(v)) node[k] = map.get(v);
+            else if (v && typeof v === 'object') swapBlobUrlsInPlace(v, toRefMode);
           }
         }
       }
 
-      function revertBlobUrlsToGdriveRefs(node) {
+      function safeCallOrigSaveState() {
+        if (typeof origSaveState !== 'function') return;
+        swapBlobUrlsInPlace(state, true);
+        try {
+          return origSaveState();
+        } finally {
+          swapBlobUrlsInPlace(state, false);
+        }
+      }
+
+      function revertBlobUrlsToRefsClone(node) {
         if (!node) return node;
         if (typeof node === 'string' && node.startsWith('blob:')) {
-          for (const [fid, bUrl] of photoBlobUrlMap.entries()) {
-            if (bUrl === node) return `gdrive://${fid}`;
-          }
-          return node;
+          return blobUrlToRef.get(node) || node;
         }
-        if (Array.isArray(node)) return node.map(revertBlobUrlsToGdriveRefs);
+        if (Array.isArray(node)) return node.map(revertBlobUrlsToRefsClone);
         if (typeof node === 'object') {
           const out = {};
-          for (const k of Object.keys(node)) out[k] = revertBlobUrlsToGdriveRefs(node[k]);
+          for (const k of Object.keys(node)) out[k] = revertBlobUrlsToRefsClone(node[k]);
           return out;
         }
         return node;
       }
 
-      // ---------------- 4. 모듈 분할 (모든 테마·색상·프로필 키 100% 포함) ----------------
+      // ---------------- 5. 모듈 분할 (테마 · 프로필 · 전 앱 · 월별 일기) ----------------
       function collectThemeLocalStorageExtras() {
         const extras = {};
         try {
@@ -33798,7 +34005,6 @@
         const modules = {};
         if (!st || typeof st !== 'object') return modules;
 
-        // 1) 테마 · 커스텀 색상 · 배경 패턴 · 폰트 · 위젯 등 state 내 모든 설정 키 자동 수집
         const themeAndSettings = {};
         Object.keys(st).forEach((k) => {
           if (!DEDICATED_STATE_KEYS.has(k) && st[k] !== undefined) {
@@ -33808,7 +34014,6 @@
         themeAndSettings.__lsThemeExtras = collectThemeLocalStorageExtras();
         modules['theme_all'] = themeAndSettings;
 
-        // 2) 내 컴퓨터 프로필 (이름·한줄소개·프로필사진) 독립 모듈
         const p = getAppProfileRef();
         modules['profile_card'] = {
           loggedIn: true,
@@ -33821,13 +34026,11 @@
           googleName: p.googleName || currentFbUser?.displayName || ''
         };
 
-        // 3) 앱별 데이터 모듈
         ['events', 'budget', 'fxWallet', 'wish', 'hobbyTrade', 'preorderBoard',
          'study', 'culture', 'health', 'gourmet', 'travel', 'goals'].forEach((k) => {
           if (st[k] !== undefined) modules[`app_${k}`] = st[k];
         });
 
-        // 4) 데일리 일기 월별 분할 (daily_YYYY-MM)
         const daily = st.daily || {};
         const byMonth = {};
         for (const dk of Object.keys(daily)) {
@@ -33906,7 +34109,7 @@
         }, 70);
       }
 
-      // ---------------- 5. Firestore 실시간 리스너 & 변경 모듈 업로드 ----------------
+      // ---------------- 6. Firestore 실시간 리스너 & 변경 모듈 업로드 ----------------
       async function pushChangedModulesToFirestore(forceAll = false) {
         if (!fbDb || !currentFbUser || isApplyingRemote || !initialSyncReady) return;
         if (!forceAll && !userInteracted) return;
@@ -33915,21 +34118,29 @@
         const colRef = fbDb.collection('users').doc(currentFbUser.uid).collection('modules');
 
         for (const [modId, rawData] of Object.entries(modules)) {
-          const cleanForCompare = revertBlobUrlsToGdriveRefs(rawData);
+          const cleanForCompare = revertBlobUrlsToRefsClone(rawData);
           const preJson = JSON.stringify(cleanForCompare);
           if (!forceAll && lastModuleHashes.get(modId) === preJson) continue;
 
           setSyncStatus('saving');
-          const processed = await replaceBase64PhotosInNode(cleanForCompare, modId === 'profile_card');
-          if (modId === 'daily_' + modId.slice(6) && state?.daily) {
-            Object.assign(state.daily, processed);
-            hydrateGdriveUrlsInMemory(state.daily, () => scheduleUIRefresh(false));
-          } else if (modId === 'profile_card') {
-            const p = getAppProfileRef();
-            if (processed.avatar) p.avatar = processed.avatar;
+          const processed = await prepareNodePhotosForUpload(cleanForCompare, modId === 'profile_card');
+          const finalJson = JSON.stringify(processed);
+
+          if (finalJson !== preJson) {
+            if (modId.startsWith('app_')) {
+              const appKey = modId.slice(4);
+              state[appKey] = JSON.parse(finalJson);
+              hydratePhotoRefsInMemory(state[appKey], () => scheduleUIRefresh(false));
+            } else if (modId.startsWith('daily_') && state?.daily) {
+              Object.assign(state.daily, JSON.parse(finalJson));
+              hydratePhotoRefsInMemory(state.daily, () => scheduleUIRefresh(false));
+            } else if (modId === 'profile_card') {
+              const p = getAppProfileRef();
+              if (processed.avatar) p.avatar = processed.avatar;
+            }
+            safeCallOrigSaveState();
           }
 
-          const finalJson = JSON.stringify(processed);
           lastModuleHashes.set(modId, finalJson);
 
           try {
@@ -33950,25 +34161,45 @@
       window.forceSyncAllToFirebaseNow = async function () {
         if (!currentFbUser) return;
         initialSyncReady = true;
+        if (driveRefreshToken) await ensureValidDriveAccessToken(false);
         await pushChangedModulesToFirestore(true);
+        hydratePhotoRefsInMemory(state, () => scheduleUIRefresh(false));
         if (typeof showToast === 'function') {
-          showToast('⚡ 현재 기기의 테마 · 프로필 · 전체 기록을 실시간 서버에 반영했습니다!');
+          showToast('⚡ 전체 기록과 구글 드라이브 사진 동기화를 완료했습니다!');
         }
       };
 
       function startRealtimeSyncListener(user) {
         if (unsubModules) { unsubModules(); unsubModules = null; }
+        if (unsubDriveAuth) { unsubDriveAuth(); unsubDriveAuth = null; }
         lastModuleHashes.clear();
         initialSyncReady = false;
 
-        // 로그인 확인 즉시 [시작] 메뉴의 "로그인을 해주세요" 제거
         syncNativeProfileBarUI();
 
+        // 1) PC/모바일 간 구글 드라이브 영구 갱신키 실시간 공유 리스너
+        unsubDriveAuth = fbDb.collection('users').doc(user.uid)
+          .collection('private').doc('driveAuth')
+          .onSnapshot((docSnap) => {
+            const cloudRt = docSnap.exists ? (docSnap.data()?.refreshToken || '') : '';
+            if (cloudRt && cloudRt !== driveRefreshToken) {
+              driveRefreshToken = cloudRt;
+              try { localStorage.setItem(DRIVE_REFRESH_KEY, cloudRt); } catch (e) {}
+              renderFirebaseAuthSlot();
+              ensureValidDriveAccessToken(false).then((tok) => {
+                if (tok) hydratePhotoRefsInMemory(state, () => scheduleUIRefresh(false));
+              });
+            } else if (!cloudRt && driveRefreshToken) {
+              // 이 기기에만 영구키가 있었다면 다른 기기도 쓸 수 있게 올려줌
+              saveDriveRefreshTokenAll(driveRefreshToken, true);
+            }
+          }, () => {});
+
+        // 2) 기록 모듈 실시간 리스너
         const colRef = fbDb.collection('users').doc(user.uid).collection('modules');
         setSyncStatus('connecting');
 
         unsubModules = colRef.onSnapshot(async (snap) => {
-          // 1) 완전히 비어 있는 새 계정일 때만 초기 업로드
           if (snap.empty) {
             initialSyncReady = true;
             await pushChangedModulesToFirestore(true);
@@ -34016,10 +34247,11 @@
             });
 
             if (hasRemoteUpdate) {
-              hydrateGdriveUrlsInMemory(state, () => scheduleUIRefresh(false));
-              if (typeof origSaveState === 'function') origSaveState();
+              hydratePhotoRefsInMemory(state, () => scheduleUIRefresh(false));
+              safeCallOrigSaveState();
               scheduleUIRefresh(themeOrProfileChanged || !initialSyncReady);
             } else if (!initialSyncReady) {
+              hydratePhotoRefsInMemory(state, () => scheduleUIRefresh(false));
               scheduleUIRefresh(true);
             }
           } finally {
@@ -34032,7 +34264,6 @@
           lastSyncTimeText = formatNowTime();
           setSyncStatus('live');
 
-          // 기존에 이미 꾸며둔 기기(PC)에서 처음 v2.8을 켰을 때 theme_all / profile_card를 자동 업로드해 모바일에 전달!
           if (wasFirstLoad && hadCustomizedSetupAtBoot && (!hasThemeAllDoc || !hasProfileCardDoc)) {
             await pushChangedModulesToFirestore(true);
           }
@@ -34042,7 +34273,7 @@
         });
       }
 
-      // ---------------- 6. 프로필 모달 내부 구글 실시간 카드 렌더링 ----------------
+      // ---------------- 7. 프로필 모달 내부 단일 하이브리드 카드 렌더링 ----------------
       function setSyncStatus(mode) {
         currentSyncMode = mode;
         renderFirebaseAuthSlot();
@@ -34074,8 +34305,10 @@
             };
             const b = badgeMap[currentSyncMode] || badgeMap.live;
             const subLine = currentSyncMode === 'saving'
-              ? '⚡ 변경사항 실시간 반영 중...'
+              ? '⚡ 기록·사진 실시간 반영 중...'
               : (lastSyncTimeText ? `⚡ 최근 자동 반영: ${lastSyncTimeText}` : '⚡ 모든 기기 실시간 자동 반영 중');
+
+            const isDriveLinked = Boolean(driveRefreshToken);
 
             slot.className = 'cozy-card rounded-2xl p-4 space-y-3';
             slot.innerHTML = `
@@ -34090,8 +34323,20 @@
                 <span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${b.cls}">${b.text}</span>
               </div>
 
-              <div class="p-2.5 rounded-xl cozy-sub-card text-[11px] leading-relaxed" style="color: var(--ink-mid);">
-                ✨ <b>실시간 자동 반영 활성화됨</b> — 일기·가계부·일정·테마·프로필까지 모든 기기에 즉시 동기화됩니다.
+              <!-- 사진 구글 드라이브 자동 연장 상태 바 -->
+              <div class="p-2.5 rounded-xl cozy-sub-card flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div class="min-w-0 flex-1">
+                  ${isDriveLinked
+                    ? `<span class="font-bold text-emerald-700">☁️ 사진 구글 드라이브 자동 연장 ON</span>
+                       <p class="mt-0.5" style="color: var(--ink-soft);">사진은 개인 구글 드라이브에 저장되며 모든 기기에서 자동 연장됩니다.</p>`
+                    : `<span class="font-bold text-amber-700">📷 사진 구글 드라이브 미연결</span>
+                       <p class="mt-0.5" style="color: var(--ink-soft);">최초 1회만 연결하면 PC·모바일에서 사진이 엑박 없이 자동 연동됩니다.</p>`
+                  }
+                </div>
+                <button type="button" onclick="connectGoogleDriveForPhotos()"
+                        class="px-2.5 py-1.5 rounded-xl text-[11px] font-bold shrink-0 ${isDriveLinked ? 'cozy-btn' : 'cozy-btn accent-btn'}">
+                  ${isDriveLinked ? '재연결' : '☁️ 사진 드라이브 1회 연결'}
+                </button>
               </div>
 
               <div class="flex items-center justify-between gap-2 pt-0.5">
@@ -34128,17 +34373,13 @@
         }
       }
 
-      // ---------------- 7. 로그인 · 로그아웃 및 기존 드라이브 함수 대체 ----------------
+      // ---------------- 8. 로그인 · 로그아웃 및 기존 함수 연결 ----------------
       window.loginFirebaseRealtime = async function () {
         await initFirebaseOnce();
         if (!fbAuth) return;
         const provider = new firebase.auth.GoogleAuthProvider();
-        provider.addScope('https://www.googleapis.com/auth/drive.appdata');
         try {
-          const res = await fbAuth.signInWithPopup(provider);
-          if (res?.credential?.accessToken) {
-            saveDriveToken(res.credential.accessToken, 3500);
-          }
+          await fbAuth.signInWithPopup(provider);
           if (typeof showToast === 'function') showToast('⚡ 실시간 자동 동기화가 연결되었습니다!');
         } catch (e) {
           if (e?.code === 'auth/popup-blocked') {
@@ -34150,7 +34391,12 @@
 
       window.logoutFirebaseRealtime = async function () {
         if (unsubModules) { unsubModules(); unsubModules = null; }
+        if (unsubDriveAuth) { unsubDriveAuth(); unsubDriveAuth = null; }
+        if (autoRefreshTimer) clearTimeout(autoRefreshTimer);
         initialSyncReady = false;
+        saveDriveAccessTokenLocal('', 0);
+        driveRefreshToken = '';
+        try { localStorage.removeItem(DRIVE_REFRESH_KEY); } catch (e) {}
         if (fbAuth) await fbAuth.signOut();
         currentFbUser = null;
         const p = getAppProfileRef();
@@ -34169,7 +34415,7 @@
       const origSaveState = window.saveState;
       if (typeof origSaveState === 'function' && !origSaveState.__fbHybridHooked) {
         window.saveState = function () {
-          const ret = origSaveState.apply(this, arguments);
+          const ret = safeCallOrigSaveState();
           if (!isApplyingRemote && currentFbUser && initialSyncReady && userInteracted) {
             if (pushTimer) clearTimeout(pushTimer);
             pushTimer = setTimeout(() => pushChangedModulesToFirestore(false), 380);
@@ -34179,7 +34425,6 @@
         origSaveState.__fbHybridHooked = true;
       }
 
-      // 프로필 이름·소개·사진이나 테마를 바꿀 때도 빠짐없이 실시간 업로드 트리거
       ['updateProfileTextLive', 'handleProfileAvatarUpload', 'useGoogleProfilePicture',
        'resetProfileAvatarToPixel', 'setTheme', 'setFont'].forEach((fnName) => {
         const orig = window[fnName];
@@ -34209,18 +34454,26 @@
         }
       });
 
+      // 화면 복귀 시 토큰 만료 임박이면 백그라운드 자동 연장
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && driveRefreshToken && Date.now() >= driveAccessExpiresAt - 120000) {
+          ensureValidDriveAccessToken(false);
+        }
+      });
+
       async function initFirebaseOnce() {
         if (fbApp) return;
         injectMobileSafeStyles();
+        if (typeof state !== 'undefined' && state) {
+          hydratePhotoRefsInMemory(state, () => scheduleUIRefresh(false));
+        }
         await ensureFirebaseSDKReady();
         fbApp = firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG);
         fbAuth = firebase.auth();
         fbDb = firebase.firestore();
 
         try { await fbAuth.setPersistence(firebase.auth.Auth.Persistence.LOCAL); } catch (e) {}
-        fbAuth.getRedirectResult().then((res) => {
-          if (res?.credential?.accessToken) saveDriveToken(res.credential.accessToken, 3500);
-        }).catch(() => {});
+        fbAuth.getRedirectResult().catch(() => {});
 
         fbAuth.onAuthStateChanged((user) => {
           currentFbUser = user || null;
@@ -34228,6 +34481,7 @@
             startRealtimeSyncListener(user);
           } else {
             if (unsubModules) { unsubModules(); unsubModules = null; }
+            if (unsubDriveAuth) { unsubDriveAuth(); unsubDriveAuth = null; }
             initialSyncReady = false;
             setSyncStatus('off');
           }
@@ -34241,7 +34495,6 @@
         setTimeout(initFirebaseOnce, 150);
       }
     })();
-
     // ==================== [입력칸 패치] 맞춤법 빨간 물결 밑줄 전체 비활성화 ====================
     (function disableAllSpellcheckRedLines() {
       document.documentElement.setAttribute('spellcheck', 'false');
