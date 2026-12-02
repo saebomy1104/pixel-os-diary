@@ -33297,7 +33297,7 @@
       else bootMultiDayPatch();
     })();
 
-    // ==================== [실시간 하이브리드 패치 v3.0] 텍스트=Firebase + 사진=구글드라이브(Worker 자동연장) ====================
+    // ==================== [실시간 하이브리드 패치 v3.1] 텍스트=Firebase + 사진(cozymedia 포함)=구글드라이브(Worker 자동연장) ====================
     (function applyFirebaseRealtimeHybridSyncPatch() {
       const FIREBASE_CONFIG = {
         apiKey: "AIzaSyCTmJkv8B7RncBNQW8hRcyQrsOVcy4OdhY",
@@ -33334,6 +33334,7 @@
       let initialSyncReady = false;
       let userInteracted = false;
       let isRenderingAuthCard = false;
+      let isMigratingCozyMedia = false;
       let pushTimer = null;
       let autoRefreshTimer = null;
       let photoCacheDbPromise = null;
@@ -33345,6 +33346,9 @@
       let driveAccessExpiresAt = 0;
       let driveRefreshToken = '';
       let driveRefreshInFlight = null;
+
+      // cozymedia: 원본이 저장된 네이티브 IndexedDB 자동 탐색 캐시
+      let detectedCozyMediaStore = null; // { dbName, storeName }
 
       try {
         driveRefreshToken = localStorage.getItem(DRIVE_REFRESH_KEY) || '';
@@ -33568,7 +33572,6 @@
           return driveAccessToken;
         }
 
-        // 로컬에 없으면 Firebase 내 계정 보안 문서에서 자동 조회 (PC에서 1회 연결 시 모바일 자동 상속)
         if (!driveRefreshToken && fbDb && currentFbUser) {
           try {
             const snap = await fbDb.collection('users').doc(currentFbUser.uid)
@@ -33615,7 +33618,6 @@
         return driveRefreshInFlight;
       }
 
-      // 최초 1회 구글 드라이브 사진 저장소 연결 (팝업 1번 → 영구 자동 연장 등록)
       window.connectGoogleDriveForPhotos = async function () {
         const clientId = getGoogleClientId();
         if (!clientId) {
@@ -33649,10 +33651,9 @@
                   await saveDriveRefreshTokenAll(data.refresh_token, true);
                 }
                 renderFirebaseAuthSlot();
-                // 깨져있던 기존 드라이브 사진 즉시 재로딩 + 새 사진 동기화
                 hydratePhotoRefsInMemory(state, () => scheduleUIRefresh(false));
                 if (currentFbUser && initialSyncReady) {
-                  await pushChangedModulesToFirestore(true);
+                  await migrateLocalCozyMediaToDrive();
                 }
                 if (typeof showToast === 'function') {
                   showToast('☁️ 구글 드라이브 사진 자동 연장이 연결되었습니다! (PC·모바일 자동 적용)');
@@ -33669,7 +33670,131 @@
         codeClient.requestCode();
       };
 
-      // ---------------- 4. 로컬 사진 캐시(IndexedDB) & 구글 드라이브 사진 업/다운로드 ----------------
+      // ---------------- 4. 네이티브 cozymedia: IndexedDB 사진 원본 자동 추출기 ----------------
+      async function recordToBlob(rec) {
+        if (!rec) return null;
+        if (rec instanceof Blob) return rec;
+        if (typeof rec === 'string') {
+          if (rec.startsWith('data:image/')) return await dataUrlToBlob(rec);
+          return null;
+        }
+        if (typeof rec === 'object') {
+          const directKeys = ['blob', 'file', 'data', 'dataUrl', 'url', 'src', 'value', 'content'];
+          for (const k of directKeys) {
+            const v = rec[k];
+            if (v instanceof Blob) return v;
+            if (typeof v === 'string' && v.startsWith('data:image/')) return await dataUrlToBlob(v);
+          }
+          for (const v of Object.values(rec)) {
+            if (v instanceof Blob) return v;
+            if (typeof v === 'string' && v.startsWith('data:image/')) return await dataUrlToBlob(v);
+          }
+        }
+        return null;
+      }
+
+      function readKeyFromIdbStore(dbName, storeName, keysToTry) {
+        return new Promise((resolve) => {
+          let settled = false;
+          const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+          try {
+            const req = indexedDB.open(dbName);
+            req.onerror = () => done(null);
+            req.onsuccess = () => {
+              const db = req.result;
+              if (!db.objectStoreNames.contains(storeName)) {
+                try { db.close(); } catch (e) {}
+                return done(null);
+              }
+              try {
+                const tx = db.transaction(storeName, 'readonly');
+                const store = tx.objectStore(storeName);
+                let idx = 0;
+                const tryNext = () => {
+                  if (idx >= keysToTry.length) {
+                    try { db.close(); } catch (e) {}
+                    return done(null);
+                  }
+                  const g = store.get(keysToTry[idx++]);
+                  g.onsuccess = () => {
+                    if (g.result !== undefined && g.result !== null) {
+                      try { db.close(); } catch (e) {}
+                      return done(g.result);
+                    }
+                    tryNext();
+                  };
+                  g.onerror = () => tryNext();
+                };
+                tryNext();
+              } catch (e) {
+                try { db.close(); } catch (ce) {}
+                done(null);
+              }
+            };
+          } catch (e) {
+            done(null);
+          }
+        });
+      }
+
+      async function extractBlobFromCozyMediaRef(refStr) {
+        if (typeof refStr !== 'string' || !refStr.startsWith('cozymedia:')) return null;
+        const shortKey = refStr.slice('cozymedia:'.length);
+        const keysToTry = [shortKey, refStr];
+
+        // 1) 이미 찾은 네이티브 DB/스토어가 있으면 1ms 만에 즉시 조회
+        if (detectedCozyMediaStore) {
+          const rec = await readKeyFromIdbStore(detectedCozyMediaStore.dbName, detectedCozyMediaStore.storeName, keysToTry);
+          const blob = await recordToBlob(rec);
+          if (blob) return blob;
+        }
+
+        // 2) 브라우저의 모든 IndexedDB 목록 자동 스캔
+        const skipDbs = new Set([
+          PHOTO_CACHE_DB, 'CozyLocalSyncVaultDB_v2', 'CozyCustomAssetsDB_v1',
+          'firebaseLocalStorageDb', 'firebase-heartbeat-database'
+        ]);
+        const candidateNames = [];
+        if (typeof indexedDB.databases === 'function') {
+          try {
+            const dbs = await indexedDB.databases();
+            dbs.forEach(d => {
+              if (d?.name && !skipDbs.has(d.name)) candidateNames.push(d.name);
+            });
+          } catch (e) {}
+        }
+        // Safari 등 databases() 미지원 환경용 후보 이름
+        ['cozy_media_db', 'CozyMediaDB', 'cozyMediaDB', 'CozyDiaryMediaDB', 'cozy_diary_media', 'cozymedia'].forEach(n => {
+          if (!candidateNames.includes(n)) candidateNames.push(n);
+        });
+
+        for (const dbName of candidateNames) {
+          const storeNames = await new Promise((resolve) => {
+            try {
+              const req = indexedDB.open(dbName);
+              req.onerror = () => resolve([]);
+              req.onsuccess = () => {
+                const db = req.result;
+                const names = Array.from(db.objectStoreNames || []);
+                try { db.close(); } catch (e) {}
+                resolve(names);
+              };
+            } catch (e) { resolve([]); }
+          });
+
+          for (const storeName of storeNames) {
+            const rec = await readKeyFromIdbStore(dbName, storeName, keysToTry);
+            const blob = await recordToBlob(rec);
+            if (blob) {
+              detectedCozyMediaStore = { dbName, storeName };
+              return blob;
+            }
+          }
+        }
+        return null;
+      }
+
+      // ---------------- 5. 로컬 사진 캐시(IndexedDB) & 구글 드라이브 사진 업/다운로드 ----------------
       function openPhotoCacheDB() {
         if (photoCacheDbPromise) return photoCacheDbPromise;
         photoCacheDbPromise = new Promise((resolve, reject) => {
@@ -33721,7 +33846,7 @@
         return objUrl;
       }
 
-      function compressDataUrlToBlob(dataUrl, maxSide = PHOTO_MAX_SIDE, quality = PHOTO_QUALITY) {
+      function compressImageSourceToBlob(srcUrl, maxSide = PHOTO_MAX_SIDE, quality = PHOTO_QUALITY) {
         return new Promise((resolve) => {
           const img = new Image();
           img.onload = () => {
@@ -33741,8 +33866,20 @@
             }, 'image/webp', quality);
           };
           img.onerror = () => resolve(null);
-          img.src = dataUrl;
+          img.src = srcUrl;
         });
+      }
+
+      async function compressBlobIfLarge(blob) {
+        if (!blob) return null;
+        if (blob.size <= 220 * 1024) return blob; // 이미 220KB 이하로 가벼우면 그대로 업로드
+        const tmpUrl = URL.createObjectURL(blob);
+        try {
+          const compressed = await compressImageSourceToBlob(tmpUrl, PHOTO_MAX_SIDE, PHOTO_QUALITY);
+          return compressed || blob;
+        } finally {
+          URL.revokeObjectURL(tmpUrl);
+        }
       }
 
       function blobToDataUrl(blob) {
@@ -33764,7 +33901,6 @@
         }
       }
 
-      // 압축된 사진을 개인 구글 드라이브(appDataFolder)에 업로드 (서버비 0원!)
       async function uploadBlobToGoogleDrive(blob) {
         let token = await ensureValidDriveAccessToken(false);
         if (!token) return null;
@@ -33805,7 +33941,6 @@
         }
       }
 
-      // gdrive:// (메인) 및 fbphoto:// (이전 버전 호환) 참조를 blob: URL로 복원
       async function resolvePhotoRefToBlobUrl(refStr) {
         if (!refStr) return '';
         if (refToBlobUrl.has(refStr)) return refToBlobUrl.get(refStr);
@@ -33837,7 +33972,6 @@
               return registerBlobMapping(refStr, blob);
             }
 
-            // v2.9에서 올라간 fbphoto:// 사진도 깨지지 않게 호환 유지
             if (refStr.startsWith('fbphoto://')) {
               const photoId = refStr.slice(10);
               const cached = await getCachedPhotoBlob(photoId);
@@ -33866,7 +34000,7 @@
         return job;
       }
 
-      // 업로드 전: 새 사진은 개인 구글 드라이브로 업로드 (미연결 시 안전 압축 폴백)
+      // 업로드 전: data:image/ 및 cozymedia: 사진을 모두 개인 구글 드라이브(gdrive://)로 자동 변환
       async function prepareNodePhotosForUpload(node, isAvatar = false) {
         if (!node) return node;
         if (typeof node === 'string') {
@@ -33875,15 +34009,29 @@
             if (mapped) node = mapped;
           }
 
+          // ★ 핵심: 네이티브 cozymedia:img_... 사진 원본을 IndexedDB에서 꺼내 드라이브로 업로드
+          if (node.startsWith('cozymedia:')) {
+            const rawBlob = await extractBlobFromCozyMediaRef(node);
+            if (!rawBlob) return node; // 다른 기기 전용 cozymedia면 건드리지 않고 보존
+            if (isAvatar) {
+              const tiny = await compressBlobIfLarge(rawBlob);
+              const du = await blobToDataUrl(tiny);
+              return du || node;
+            }
+            const readyBlob = await compressBlobIfLarge(rawBlob);
+            const gdriveRef = await uploadBlobToGoogleDrive(readyBlob);
+            return gdriveRef || node;
+          }
+
           if (node.startsWith('data:image/')) {
             if (isAvatar) {
               if (node.length > 90000) {
-                const tinyBlob = await compressDataUrlToBlob(node, 256, 0.85);
+                const tinyBlob = await compressImageSourceToBlob(node, 256, 0.85);
                 if (tinyBlob) return await blobToDataUrl(tinyBlob);
               }
               return node;
             }
-            const blob = await compressDataUrlToBlob(node, PHOTO_MAX_SIDE, PHOTO_QUALITY) || await dataUrlToBlob(node);
+            const blob = await compressImageSourceToBlob(node, PHOTO_MAX_SIDE, PHOTO_QUALITY) || await dataUrlToBlob(node);
             if (blob) {
               const gdriveRef = await uploadBlobToGoogleDrive(blob);
               if (gdriveRef) return gdriveRef;
@@ -33940,6 +34088,18 @@
         }
       }
 
+      // DOM에 gdrive:// 이미지가 그려지자마자 즉시 blob URL로 치환하는 안전망
+      document.addEventListener('error', (ev) => {
+        const el = ev.target;
+        if (!el || el.tagName !== 'IMG') return;
+        const src = el.getAttribute('src') || '';
+        if (src.startsWith('gdrive://') || src.startsWith('fbphoto://')) {
+          resolvePhotoRefToBlobUrl(src).then((blobUrl) => {
+            if (blobUrl && el.getAttribute('src') === src) el.src = blobUrl;
+          });
+        }
+      }, true);
+
       function swapBlobUrlsInPlace(node, toRefMode) {
         if (!node || typeof node !== 'object') return;
         const map = toRefMode ? blobUrlToRef : refToBlobUrl;
@@ -33983,7 +34143,7 @@
         return node;
       }
 
-      // ---------------- 5. 모듈 분할 (테마 · 프로필 · 전 앱 · 월별 일기) ----------------
+      // ---------------- 6. 모듈 분할 (테마 · 프로필 · 전 앱 · 월별 일기) ----------------
       function collectThemeLocalStorageExtras() {
         const extras = {};
         try {
@@ -34109,22 +34269,31 @@
         }, 70);
       }
 
-      // ---------------- 6. Firestore 실시간 리스너 & 변경 모듈 업로드 ----------------
-      async function pushChangedModulesToFirestore(forceAll = false) {
-        if (!fbDb || !currentFbUser || isApplyingRemote || !initialSyncReady) return;
-        if (!forceAll && !userInteracted) return;
+      // ---------------- 7. Firestore 실시간 리스너 & 변경 모듈 업로드 ----------------
+      async function pushChangedModulesToFirestore(forceAll = false, onlyCozyMediaMigrate = false) {
+        if (!fbDb || !currentFbUser || isApplyingRemote || !initialSyncReady) return 0;
+        if (!forceAll && !onlyCozyMediaMigrate && !userInteracted) return 0;
 
         const modules = buildModulesFromState(state);
         const colRef = fbDb.collection('users').doc(currentFbUser.uid).collection('modules');
+        let uploadedCount = 0;
 
         for (const [modId, rawData] of Object.entries(modules)) {
           const cleanForCompare = revertBlobUrlsToRefsClone(rawData);
           const preJson = JSON.stringify(cleanForCompare);
-          if (!forceAll && lastModuleHashes.get(modId) === preJson) continue;
+
+          if (onlyCozyMediaMigrate) {
+            if (!preJson.includes('cozymedia:')) continue;
+          } else if (!forceAll && lastModuleHashes.get(modId) === preJson) {
+            continue;
+          }
 
           setSyncStatus('saving');
           const processed = await prepareNodePhotosForUpload(cleanForCompare, modId === 'profile_card');
           const finalJson = JSON.stringify(processed);
+
+          // cozymedia 마이그레이션 전용 모드일 때는 실제 사진 변환이 일어났을 때만 업로드
+          if (onlyCozyMediaMigrate && finalJson === preJson) continue;
 
           if (finalJson !== preJson) {
             if (modId.startsWith('app_')) {
@@ -34149,6 +34318,7 @@
               updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
               updatedBy: CLIENT_ID
             });
+            uploadedCount++;
             lastSyncTimeText = formatNowTime();
             setSyncStatus('live');
           } catch (e) {
@@ -34156,13 +34326,32 @@
             setSyncStatus('error');
           }
         }
+
+        if (uploadedCount > 0) scheduleUIRefresh(false);
+        return uploadedCount;
+      }
+
+      // 기존에 각 기기에 남아있던 cozymedia: 사진들을 백그라운드에서 자동으로 구글 드라이브로 이관
+      async function migrateLocalCozyMediaToDrive() {
+        if (isMigratingCozyMedia || !currentFbUser || !initialSyncReady || !driveRefreshToken) return;
+        isMigratingCozyMedia = true;
+        try {
+          const tok = await ensureValidDriveAccessToken(false);
+          if (!tok) return;
+          const cnt = await pushChangedModulesToFirestore(false, true);
+          if (cnt > 0 && typeof showToast === 'function') {
+            showToast('☁️ 기존 사진들을 구글 드라이브에 자동 업로드했습니다! 다른 기기에서도 바로 보입니다.');
+          }
+        } finally {
+          isMigratingCozyMedia = false;
+        }
       }
 
       window.forceSyncAllToFirebaseNow = async function () {
         if (!currentFbUser) return;
         initialSyncReady = true;
         if (driveRefreshToken) await ensureValidDriveAccessToken(false);
-        await pushChangedModulesToFirestore(true);
+        await pushChangedModulesToFirestore(true, false);
         hydratePhotoRefsInMemory(state, () => scheduleUIRefresh(false));
         if (typeof showToast === 'function') {
           showToast('⚡ 전체 기록과 구글 드라이브 사진 동기화를 완료했습니다!');
@@ -34177,7 +34366,6 @@
 
         syncNativeProfileBarUI();
 
-        // 1) PC/모바일 간 구글 드라이브 영구 갱신키 실시간 공유 리스너
         unsubDriveAuth = fbDb.collection('users').doc(user.uid)
           .collection('private').doc('driveAuth')
           .onSnapshot((docSnap) => {
@@ -34187,22 +34375,23 @@
               try { localStorage.setItem(DRIVE_REFRESH_KEY, cloudRt); } catch (e) {}
               renderFirebaseAuthSlot();
               ensureValidDriveAccessToken(false).then((tok) => {
-                if (tok) hydratePhotoRefsInMemory(state, () => scheduleUIRefresh(false));
+                if (tok) {
+                  hydratePhotoRefsInMemory(state, () => scheduleUIRefresh(false));
+                  migrateLocalCozyMediaToDrive();
+                }
               });
             } else if (!cloudRt && driveRefreshToken) {
-              // 이 기기에만 영구키가 있었다면 다른 기기도 쓸 수 있게 올려줌
               saveDriveRefreshTokenAll(driveRefreshToken, true);
             }
           }, () => {});
 
-        // 2) 기록 모듈 실시간 리스너
         const colRef = fbDb.collection('users').doc(user.uid).collection('modules');
         setSyncStatus('connecting');
 
         unsubModules = colRef.onSnapshot(async (snap) => {
           if (snap.empty) {
             initialSyncReady = true;
-            await pushChangedModulesToFirestore(true);
+            await pushChangedModulesToFirestore(true, false);
             setSyncStatus('live');
             return;
           }
@@ -34264,8 +34453,12 @@
           lastSyncTimeText = formatNowTime();
           setSyncStatus('live');
 
-          if (wasFirstLoad && hadCustomizedSetupAtBoot && (!hasThemeAllDoc || !hasProfileCardDoc)) {
-            await pushChangedModulesToFirestore(true);
+          if (wasFirstLoad) {
+            if (hadCustomizedSetupAtBoot && (!hasThemeAllDoc || !hasProfileCardDoc)) {
+              await pushChangedModulesToFirestore(true, false);
+            }
+            // 기존 cozymedia: 사진이 이 기기에 남아있다면 자동으로 드라이브에 올려서 다른 기기와 공유
+            setTimeout(() => migrateLocalCozyMediaToDrive(), 450);
           }
         }, (err) => {
           console.error('[Firestore Listener Error]', err);
@@ -34273,7 +34466,7 @@
         });
       }
 
-      // ---------------- 7. 프로필 모달 내부 단일 하이브리드 카드 렌더링 ----------------
+      // ---------------- 8. 프로필 모달 내부 단일 하이브리드 카드 렌더링 ----------------
       function setSyncStatus(mode) {
         currentSyncMode = mode;
         renderFirebaseAuthSlot();
@@ -34323,7 +34516,6 @@
                 <span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${b.cls}">${b.text}</span>
               </div>
 
-              <!-- 사진 구글 드라이브 자동 연장 상태 바 -->
               <div class="p-2.5 rounded-xl cozy-sub-card flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <div class="min-w-0 flex-1">
                   ${isDriveLinked
@@ -34373,7 +34565,7 @@
         }
       }
 
-      // ---------------- 8. 로그인 · 로그아웃 및 기존 함수 연결 ----------------
+      // ---------------- 9. 로그인 · 로그아웃 및 기존 함수 연결 ----------------
       window.loginFirebaseRealtime = async function () {
         await initFirebaseOnce();
         if (!fbAuth) return;
@@ -34418,7 +34610,7 @@
           const ret = safeCallOrigSaveState();
           if (!isApplyingRemote && currentFbUser && initialSyncReady && userInteracted) {
             if (pushTimer) clearTimeout(pushTimer);
-            pushTimer = setTimeout(() => pushChangedModulesToFirestore(false), 380);
+            pushTimer = setTimeout(() => pushChangedModulesToFirestore(false, false), 380);
           }
           return ret;
         };
@@ -34434,7 +34626,7 @@
             if (!isApplyingRemote && currentFbUser && initialSyncReady) {
               userInteracted = true;
               if (pushTimer) clearTimeout(pushTimer);
-              pushTimer = setTimeout(() => pushChangedModulesToFirestore(false), 400);
+              pushTimer = setTimeout(() => pushChangedModulesToFirestore(false, false), 400);
             }
             return ret;
           };
@@ -34454,7 +34646,6 @@
         }
       });
 
-      // 화면 복귀 시 토큰 만료 임박이면 백그라운드 자동 연장
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible' && driveRefreshToken && Date.now() >= driveAccessExpiresAt - 120000) {
           ensureValidDriveAccessToken(false);
@@ -34495,6 +34686,7 @@
         setTimeout(initFirebaseOnce, 150);
       }
     })();
+
     // ==================== [입력칸 패치] 맞춤법 빨간 물결 밑줄 전체 비활성화 ====================
     (function disableAllSpellcheckRedLines() {
       document.documentElement.setAttribute('spellcheck', 'false');
