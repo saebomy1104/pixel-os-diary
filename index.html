@@ -34168,10 +34168,10 @@
       document.addEventListener('focusin', (e) => applyNoSpellcheck(e.target), true);
     })();
 
-    // ==================== [다이어리 패치 v2] 프리노트 (2단 폴더 아코디언 트리 · 1px 슬림 테두리 · 속지 4종) ====================
+    // ==================== [다이어리 패치 v3] 프리노트 (폴더 배경색 자유 설정 · 무제목 줄 숨김 · 2단 트리) ====================
     (function applyDiaryFreeNoteFolderPatch() {
       const FOLDER_COLORS = [
-        '#FCE8E2', '#FEF3C7', '#DCFCE7', '#DBEAFE', '#EDE9FE', '#FCE7F3', '#E5E7EB'
+        '#FCE8E2', '#FFD6E0', '#FEF3C7', '#DCFCE7', '#DBEAFE', '#EDE9FE', '#F3E8FF', '#E5E7EB'
       ];
       const FOLDER_EMOJIS = [
         '📁', '🎀', '🍓', '💡', '📝', '🎬', '📚', '✈️', '🛍️', '💌', '🍀', '⭐', '🧸', '🎵', '💼', '🔒'
@@ -34213,6 +34213,25 @@
         const d = new Date();
         const p = (n) => String(n).padStart(2, '0');
         return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+      }
+
+      function normalizeHexColor(val, fallback = '#FCE8E2') {
+        const s = String(val || '').trim();
+        if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toUpperCase();
+        if (/^[0-9a-fA-F]{6}$/.test(s)) return ('#' + s).toUpperCase();
+        return fallback;
+      }
+
+      // 어두운 폴더 색상을 골랐을 때 글자색을 자동으로 밝게 보정
+      function isDarkHexColor(hex) {
+        const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+        if (!m) return false;
+        const num = parseInt(m[1], 16);
+        const r = (num >> 16) & 255;
+        const g = (num >> 8) & 255;
+        const b = num & 255;
+        const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+        return luminance < 0.56;
       }
 
       function ensureFreeNoteState() {
@@ -34260,6 +34279,12 @@
             background-color: color-mix(in srgb, var(--accent-soft) 45%, var(--paper-card));
             border: 1px solid var(--accent) !important;
             box-shadow: none !important;
+          }
+          #freenote-root .fnote-folder-bar {
+            transition: filter 0.14s ease, transform 0.1s ease;
+          }
+          #freenote-root .fnote-folder-bar:hover {
+            filter: brightness(0.97);
           }
           #fnote-body-textarea {
             line-height: 28px !important;
@@ -34393,7 +34418,7 @@
         }, 300);
       }
 
-      // 4) 폴더 추가 · 수정 · 삭제 모달
+      // 4) 폴더 추가 · 수정 · 삭제 모달 (자유 컬러피커 + HEX 코드 + 추천 프리셋)
       function ensureFolderModalDOM() {
         if (document.getElementById('freenote-folder-modal')) return;
         const modal = document.createElement('div');
@@ -34413,6 +34438,7 @@
                 <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">폴더 이름</label>
                 <input id="fnf-name-input" type="text" maxlength="28" spellcheck="false" placeholder="폴더 이름 입력"
                        onkeydown="if(event.key==='Enter') saveFreeNoteFolderModal()"
+                       oninput="updateFnFolderPreviewBar()"
                        class="w-full px-3 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold" />
               </div>
 
@@ -34420,21 +34446,40 @@
                 <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">폴더 아이콘</label>
                 <div class="flex items-center gap-2 mb-1.5">
                   <input id="fnf-emoji-input" type="text" maxlength="4" value="📁"
+                         oninput="updateFnFolderPreviewBar()"
                          class="w-12 py-1.5 rounded-xl theme-input text-center text-base" />
                   <span class="text-[11px]" style="color: var(--ink-soft);">직접 입력하거나 아래에서 선택하세요</span>
                 </div>
                 <div class="grid grid-cols-8 gap-1">
                   ${FOLDER_EMOJIS.map(em => `
-                    <button type="button" onclick="document.getElementById('fnf-emoji-input').value='${em}'"
+                    <button type="button" onclick="document.getElementById('fnf-emoji-input').value='${em}'; updateFnFolderPreviewBar();"
                             class="h-8 rounded-lg cozy-btn text-sm flex items-center justify-center">${em}</button>
                   `).join('')}
                 </div>
               </div>
 
-              <div>
-                <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">폴더 포인트 색상</label>
+              <div class="space-y-2">
+                <label class="block text-xs font-bold" style="color: var(--ink-mid);">폴더 배경색 자유 설정</label>
                 <input type="hidden" id="fnf-color-input" value="#FCE8E2" />
-                <div id="fnf-color-swatches" class="flex flex-wrap items-center gap-2"></div>
+
+                <!-- 자유 컬러피커 + HEX 코드 입력칸 + 미리보기 -->
+                <div class="flex items-center gap-2">
+                  <input id="fnf-color-picker" type="color" value="#FCE8E2"
+                         oninput="selectFnFolderColor(this.value)"
+                         class="w-10 h-9 rounded-xl cursor-pointer bg-white p-0.5 shrink-0"
+                         style="border: 1px solid var(--border-soft);" title="원하는 색상 자유 선택" />
+                  <input id="fnf-color-hex" type="text" maxlength="7" value="#FCE8E2" spellcheck="false"
+                         oninput="onFnFolderHexManualInput(this.value)"
+                         class="w-24 px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums uppercase" />
+                  <div id="fnf-folder-preview-pill"
+                       class="flex-1 px-2.5 py-1.5 rounded-xl text-xs font-bold truncate flex items-center gap-1.5">
+                    <span>📁</span>
+                    <span class="truncate">미리보기</span>
+                  </div>
+                </div>
+
+                <!-- 빠른 파스텔 프리셋 -->
+                <div id="fnf-color-swatches" class="flex flex-wrap items-center gap-1.5 pt-0.5"></div>
               </div>
 
               <div class="pt-1 flex items-center justify-between gap-2">
@@ -34453,16 +34498,46 @@
         document.body.appendChild(modal);
       }
 
-      window.selectFnFolderColor = function (hex) {
-        const inp = document.getElementById('fnf-color-input');
-        if (inp) inp.value = hex;
+      window.updateFnFolderPreviewBar = function () {
+        const pill = document.getElementById('fnf-folder-preview-pill');
+        if (!pill) return;
+        const hex = normalizeHexColor(document.getElementById('fnf-color-input')?.value, '#FCE8E2');
+        const dark = isDarkHexColor(hex);
+        const em = (document.getElementById('fnf-emoji-input')?.value || '').trim() || '📁';
+        const nm = (document.getElementById('fnf-name-input')?.value || '').trim() || '폴더 미리보기';
+
+        pill.style.backgroundColor = hex;
+        pill.style.color = dark ? '#FFFDF9' : '#2E231D';
+        pill.style.border = `1px solid ${dark ? 'rgba(255,255,255,0.18)' : 'rgba(0,0,0,0.08)'}`;
+        pill.innerHTML = `<span>${esc(em)}</span><span class="truncate">${esc(nm)}</span>`;
+      };
+
+      window.selectFnFolderColor = function (rawHex) {
+        const hex = normalizeHexColor(rawHex, '#FCE8E2');
+        const hiddenInp = document.getElementById('fnf-color-input');
+        const pickerInp = document.getElementById('fnf-color-picker');
+        const hexInp = document.getElementById('fnf-color-hex');
+
+        if (hiddenInp) hiddenInp.value = hex;
+        if (pickerInp && pickerInp.value.toUpperCase() !== hex) pickerInp.value = hex;
+        if (hexInp && document.activeElement !== hexInp) hexInp.value = hex;
+
         const box = document.getElementById('fnf-color-swatches');
-        if (!box) return;
-        box.innerHTML = FOLDER_COLORS.map(c => `
-          <button type="button" onclick="selectFnFolderColor('${c}')"
-                  class="w-7 h-7 rounded-full transition-transform ${c === hex ? 'scale-110' : 'opacity-80 hover:opacity-100'}"
-                  style="background-color:${c}; border: ${c === hex ? '2px solid var(--ink-dark)' : '1px solid rgba(0,0,0,0.12)'};"></button>
-        `).join('');
+        if (box) {
+          box.innerHTML = FOLDER_COLORS.map(c => `
+            <button type="button" onclick="selectFnFolderColor('${c}')"
+                    class="w-6 h-6 rounded-full transition-transform ${c.toUpperCase() === hex ? 'scale-110' : 'opacity-80 hover:opacity-100'}"
+                    style="background-color:${c}; border: ${c.toUpperCase() === hex ? '2px solid var(--ink-dark)' : '1px solid rgba(0,0,0,0.12)'};"></button>
+          `).join('');
+        }
+        updateFnFolderPreviewBar();
+      };
+
+      window.onFnFolderHexManualInput = function (val) {
+        const trimmed = String(val || '').trim();
+        if (/^#?[0-9a-fA-F]{6}$/.test(trimmed)) {
+          selectFnFolderColor(trimmed);
+        }
       };
 
       window.openFreeNoteFolderModal = function (folderId = '', ev = null) {
@@ -34475,7 +34550,9 @@
         document.getElementById('fnf-modal-title').textContent = existing ? '✏️ 폴더 수정' : '📁 새 폴더 만들기';
         document.getElementById('fnf-name-input').value = existing ? existing.name : '';
         document.getElementById('fnf-emoji-input').value = existing ? (existing.emoji || '📁') : '📁';
-        selectFnFolderColor(existing ? (existing.color || '#FCE8E2') : '#FCE8E2');
+        const initColor = normalizeHexColor(existing ? existing.color : '#FCE8E2', '#FCE8E2');
+        document.getElementById('fnf-color-hex').value = initColor;
+        selectFnFolderColor(initColor);
         document.getElementById('fnf-delete-btn').classList.toggle('hidden', !existing);
 
         document.getElementById('freenote-folder-modal').classList.remove('hidden');
@@ -34486,7 +34563,7 @@
         const fn = ensureFreeNoteState();
         const name = (document.getElementById('fnf-name-input')?.value || '').trim();
         const emoji = (document.getElementById('fnf-emoji-input')?.value || '').trim() || '📁';
-        const color = document.getElementById('fnf-color-input')?.value || '#FCE8E2';
+        const color = normalizeHexColor(document.getElementById('fnf-color-input')?.value, '#FCE8E2');
 
         if (!name) return showToast('폴더 이름을 입력해 주세요.');
 
@@ -34598,7 +34675,7 @@
 
         if (typeof saveState === 'function') saveState();
         renderFreeNoteView();
-        setTimeout(() => document.getElementById('fnote-title-input')?.focus(), 40);
+        setTimeout(() => document.getElementById('fnote-body-textarea')?.focus(), 40);
       };
 
       window.selectFreeNoteItem = function (noteId, ev = null) {
@@ -34699,8 +34776,8 @@
         const fn = ensureFreeNoteState();
         const note = fn.notes.find(n => n.id === activeNoteId);
         if (!note) return;
-        const label = (note.title || '').trim() || '제목 없는 노트';
-        if (!window.confirm(`'${label}' 노트를 삭제할까요?\n(삭제 후 [시작] → 휴지통에서 2주 내 복구할 수 있습니다.)`)) return;
+        const label = (note.title || '').trim() || (note.text || '').replace(/\s+/g, ' ').trim().slice(0, 18) || '선택한 노트';
+        if (!window.confirm(`'${label}' 항목을 삭제할까요?\n(삭제 후 [시작] → 휴지통에서 2주 내 복구할 수 있습니다.)`)) return;
 
         const prevFolder = note.folderId;
         fn.notes = fn.notes.filter(n => n.id !== activeNoteId);
@@ -34764,18 +34841,29 @@
         return `${note.title || ''}\n${note.text || ''}`.toLowerCase().includes(qLower);
       }
 
+      // 제목이 없으면 제목 줄을 아예 렌더링하지 않음!
       function renderNoteCardHTML(note) {
         const isSel = note.id === activeNoteId;
-        const title = (note.title || '').trim() || '제목 없는 노트';
-        const preview = (note.text || '').replace(/\s+/g, ' ').trim() || '내용 없음';
+        const hasTitle = Boolean((note.title || '').trim());
+        const cleanTitle = (note.title || '').trim();
+        const preview = (note.text || '').replace(/\s+/g, ' ').trim() || '내용을 입력해 보세요...';
 
+        if (hasTitle) {
+          return `
+            <div onclick="selectFreeNoteItem('${esc(note.id)}', event)"
+                 class="fnote-item-card ${isSel ? 'is-selected' : ''} rounded-xl px-3 py-2.5 cursor-pointer space-y-0.5">
+              <p class="text-xs font-bold truncate">${note.pinned ? '📌 ' : ''}${esc(cleanTitle)}</p>
+              <p class="text-[11px] truncate" style="color: var(--ink-soft);">${esc(preview)}</p>
+              <p class="text-[10px] tabular-nums" style="color: var(--ink-soft); opacity: 0.8;">${esc(note.updatedLabel || '')}</p>
+            </div>
+          `;
+        }
+
+        // 무제목일 때: 제목 칸 숨김 + 본문 한 줄과 날짜만 깔끔하게 표시
         return `
           <div onclick="selectFreeNoteItem('${esc(note.id)}', event)"
-               class="fnote-item-card ${isSel ? 'is-selected' : ''} rounded-xl px-3 py-2.5 cursor-pointer space-y-0.5">
-            <div class="flex items-center justify-between gap-1.5">
-              <p class="text-xs font-bold truncate">${note.pinned ? '📌 ' : ''}${esc(title)}</p>
-            </div>
-            <p class="text-[11px] truncate" style="color: var(--ink-soft);">${esc(preview)}</p>
+               class="fnote-item-card ${isSel ? 'is-selected' : ''} rounded-xl px-3 py-2 cursor-pointer space-y-0.5">
+            <p class="text-xs font-medium truncate" style="color: var(--ink-dark);">${note.pinned ? '📌 ' : ''}${esc(preview)}</p>
             <p class="text-[10px] tabular-nums" style="color: var(--ink-soft); opacity: 0.8;">${esc(note.updatedLabel || '')}</p>
           </div>
         `;
@@ -34785,15 +34873,21 @@
         const q = searchQuery.trim().toLowerCase();
         const filteredNotes = sortNotesList(notesInFolder.filter(n => matchesSearch(n, q)));
 
-        // 검색 중일 때는 일치하는 노트가 있는 폴더만 자동 펼침 표시
         if (q && filteredNotes.length === 0) return '';
 
         const folderKey = isUncategorized ? '__uncat__' : folderObj.id;
         const isOpen = q ? true : expandedFolderIds.has(folderKey);
         const arrow = isOpen ? '▾' : '▸';
 
+        // 폴더 배경색 전체 적용 및 자동 명암 대비
+        const bgHex = isUncategorized ? '#F3EFEA' : normalizeHexColor(folderObj.color, '#FCE8E2');
+        const darkBg = !isUncategorized && isDarkHexColor(bgHex);
+        const fgColor = darkBg ? '#FFFDF9' : '#2E231D';
+        const borderCol = darkBg ? 'rgba(255,255,255,0.16)' : 'rgba(0,0,0,0.08)';
+        const miniBtnStyle = `background-color:${darkBg ? 'rgba(255,255,255,0.18)' : 'rgba(255,255,255,0.68)'}; color:${fgColor}; border:1px solid ${borderCol};`;
+
         const notesListHTML = isOpen
-          ? `<div class="pl-3.5 ml-2.5 mt-1.5 mb-2 space-y-1.5" style="border-left: 1px solid var(--line-subtle);">
+          ? `<div class="pl-3 ml-2.5 mt-1.5 mb-2 space-y-1.5" style="border-left: 1.5px solid ${esc(bgHex)};">
               ${filteredNotes.length > 0
                 ? filteredNotes.map(renderNoteCardHTML).join('')
                 : `<div class="py-2 px-2.5 text-[11px] flex items-center justify-between" style="color: var(--ink-soft);">
@@ -34807,11 +34901,10 @@
         return `
           <div>
             <div onclick="toggleFreeNoteFolderAccordion('${esc(folderKey)}')"
-                 class="group w-full px-2.5 py-2 rounded-xl cursor-pointer flex items-center justify-between gap-1.5 text-xs font-bold transition-colors hover:bg-black/[0.04]"
-                 style="${isOpen ? 'background-color: var(--paper-sub, rgba(0,0,0,0.025));' : ''}">
+                 class="fnote-folder-bar w-full px-2.5 py-2 rounded-xl cursor-pointer flex items-center justify-between gap-1.5 text-xs font-bold"
+                 style="background-color:${esc(bgHex)}; color:${fgColor}; border:1px solid ${borderCol};">
               <div class="flex items-center gap-1.5 min-w-0 flex-1">
-                <span class="text-[10px] w-3 text-center opacity-65 shrink-0">${arrow}</span>
-                ${!isUncategorized ? `<span class="w-2 h-2 rounded-full shrink-0" style="background-color:${esc(folderObj.color || '#FCE8E2')}; border:1px solid rgba(0,0,0,0.12);"></span>` : ''}
+                <span class="text-[10px] w-3 text-center opacity-75 shrink-0">${arrow}</span>
                 <span class="shrink-0">${isUncategorized ? '📂' : esc(folderObj.emoji || '📁')}</span>
                 <span class="truncate">${isUncategorized ? '미분류 노트' : esc(folderObj.name)}</span>
               </div>
@@ -34820,12 +34913,14 @@
                 ${!isUncategorized ? `
                   <button type="button" onclick="createNewFreeNote('${esc(folderObj.id)}', event)"
                           title="이 폴더에 새 노트 추가"
-                          class="w-5 h-5 rounded-md cozy-btn text-xs font-bold flex items-center justify-center opacity-70 hover:opacity-100">+</button>
+                          style="${miniBtnStyle}"
+                          class="w-5 h-5 rounded-md text-xs font-bold flex items-center justify-center opacity-85 hover:opacity-100">+</button>
                   <button type="button" onclick="openFreeNoteFolderModal('${esc(folderObj.id)}', event)"
-                          title="폴더 이름·색상 수정"
-                          class="w-5 h-5 rounded-md cozy-btn text-[10px] flex items-center justify-center opacity-55 hover:opacity-100">✎</button>
+                          title="폴더 이름·배경색 수정"
+                          style="${miniBtnStyle}"
+                          class="w-5 h-5 rounded-md text-[10px] flex items-center justify-center opacity-80 hover:opacity-100">✎</button>
                 ` : ''}
-                <span class="min-w-[18px] text-right text-[10.5px] tabular-nums opacity-65">${filteredNotes.length}</span>
+                <span class="min-w-[16px] text-right text-[10.5px] tabular-nums opacity-80">${filteredNotes.length}</span>
               </div>
             </div>
             ${notesListHTML}
@@ -34928,10 +35023,10 @@
               </div>
             </div>
 
-            <!-- 노트 제목 입력 -->
+            <!-- 노트 제목 입력 (선택) -->
             <input id="fnote-title-input" type="text" spellcheck="false"
                    value="${esc(note.title || '')}"
-                   placeholder="노트 제목을 입력하세요"
+                   placeholder="제목 (선택 · 비워두면 목록에서 생략됩니다)"
                    oninput="onFreeNoteTitleLive(this.value)"
                    class="w-full px-1 py-1 bg-transparent text-base sm:text-lg font-bold focus:outline-none"
                    style="color: var(--ink-dark);" />
@@ -34968,7 +35063,6 @@
         const container = document.getElementById('diary-content');
         if (!container) return;
 
-        // 타이핑 도중 실시간 동기화가 들어와도 커서가 튀지 않도록 보호
         const activeId = document.activeElement?.id || '';
         if (document.getElementById('freenote-root') &&
             (activeId === 'fnote-title-input' || activeId === 'fnote-body-textarea' || activeId === 'fnote-search-input')) {
@@ -34983,7 +35077,7 @@
         container.innerHTML = `
           <div id="freenote-root" class="max-w-[1360px] mx-auto flex flex-col md:flex-row gap-3.5 min-h-[540px]">
 
-            <!-- 1. 좌측: 상단 검색창 + 폴더 클릭 펼침/접기 트리 사이드바 -->
+            <!-- 1. 좌측: 상단 검색창 + 폴더 전체 배경색 아코디언 트리 -->
             <div class="${mobileShowTree} ${hideTreeOnDesktop} w-full md:w-72 shrink-0 cozy-card rounded-2xl p-3.5 flex-col gap-3">
               <div class="flex items-center justify-between gap-1.5 pb-2" style="border-bottom: 1px solid var(--line-subtle);">
                 <span class="text-xs sm:text-sm font-bold">📒 내 폴더</span>
@@ -35003,7 +35097,7 @@
                      class="w-full px-3 py-1.5 rounded-xl theme-input text-xs font-bold" />
 
               <!-- 폴더 & 하위 노트 아코디언 트리 목록 -->
-              <div id="fnote-tree-slot" class="space-y-1 flex-1 max-h-[470px] overflow-y-auto pr-0.5"></div>
+              <div id="fnote-tree-slot" class="space-y-1.5 flex-1 max-h-[470px] overflow-y-auto pr-0.5"></div>
             </div>
 
             <!-- 2. 우측: 노트 작성 에디터 -->
