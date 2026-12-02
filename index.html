@@ -35871,7 +35871,490 @@
       }
     })();
 
+    // ==================== [달력 패치] 대한민국 매년 공휴일 자동 표시 & 설정에서 날짜 색상 변경 ====================
+    (function applyKoreanHolidayAutoCalendarPatch() {
+      const CACHE_PREFIX = 'cozy_kr_holidays_v1_';
+      const COLOR_PRESETS = [
+        { hex: '#E11D48', name: '기본 레드' },
+        { hex: '#F43F5E', name: '로즈 핑크' },
+        { hex: '#FB7185', name: '코랄 핑크' },
+        { hex: '#EA580C', name: '오렌지' },
+        { hex: '#9333EA', name: '퍼플' },
+        { hex: '#D97706', name: '머스타드' }
+      ];
 
+      // 고정 양력 공휴일 (오프라인 폴백용)
+      const FIXED_SOLAR_KR = {
+        '01-01': '신정',
+        '03-01': '삼일절',
+        '05-05': '어린이날',
+        '06-06': '현충일',
+        '08-15': '광복절',
+        '10-03': '개천절',
+        '10-09': '한글날',
+        '12-25': '성탄절'
+      };
+
+      // 2025~2028년 음력·대체공휴일 오프라인 폴백 테이블
+      const FALLBACK_EXTRA_BY_YEAR = {
+        2025: {
+          '2025-01-27': '임시공휴일', '2025-01-28': '설날 연휴', '2025-01-29': '설날', '2025-01-30': '설날 연휴',
+          '2025-03-03': '대체공휴일', '2025-05-05': '어린이날·부처님오신날', '2025-05-06': '대체공휴일',
+          '2025-06-03': '대통령선거일', '2025-10-05': '추석 연휴', '2025-10-06': '추석', '2025-10-07': '추석 연휴', '2025-10-08': '대체공휴일'
+        },
+        2026: {
+          '2026-02-16': '설날 연휴', '2026-02-17': '설날', '2026-02-18': '설날 연휴',
+          '2026-03-02': '대체공휴일', '2026-05-24': '부처님오신날', '2026-05-25': '대체공휴일',
+          '2026-06-03': '지방선거일', '2026-08-17': '대체공휴일',
+          '2026-09-24': '추석 연휴', '2026-09-25': '추석', '2026-09-26': '추석 연휴',
+          '2026-10-05': '대체공휴일'
+        },
+        2027: {
+          '2027-02-06': '설날 연휴', '2027-02-07': '설날', '2027-02-08': '설날 연휴', '2027-02-09': '대체공휴일',
+          '2027-05-13': '부처님오신날', '2027-08-16': '대체공휴일',
+          '2027-09-14': '추석 연휴', '2027-09-15': '추석', '2027-09-16': '추석 연휴',
+          '2027-10-04': '대체공휴일', '2027-10-11': '대체공휴일', '2027-12-27': '대체공휴일'
+        },
+        2028: {
+          '2028-01-26': '설날 연휴', '2028-01-27': '설날', '2028-01-28': '설날 연휴',
+          '2028-04-12': '국회의원선거', '2028-05-02': '부처님오신날',
+          '2028-10-02': '추석 연휴', '2028-10-03': '추석·개천절', '2028-10-04': '추석 연휴', '2028-10-05': '대체공휴일'
+        }
+      };
+
+      const yearHolidayMap = new Map();     // year -> { 'YYYY-MM-DD': '공휴일명' }
+      const yearFetchInFlight = new Set();  // 중복 요청 방지
+      let isDecorating = false;
+
+      const esc = (s) => (typeof escapeHtml === 'function'
+        ? escapeHtml(String(s ?? ''))
+        : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
+
+      function normalizeHex(val, fallback = '#E11D48') {
+        const s = String(val || '').trim();
+        if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toUpperCase();
+        if (/^[0-9a-fA-F]{6}$/.test(s)) return ('#' + s).toUpperCase();
+        return fallback;
+      }
+
+      function ensureHolidayConfig() {
+        if (typeof state === 'undefined' || !state) {
+          return { enabled: true, showName: true, color: '#E11D48' };
+        }
+        if (!state.holidayConfig || typeof state.holidayConfig !== 'object') {
+          state.holidayConfig = {
+            enabled: true,
+            showName: true,
+            color: '#E11D48'
+          };
+        }
+        if (typeof state.holidayConfig.enabled !== 'boolean') state.holidayConfig.enabled = true;
+        if (typeof state.holidayConfig.showName !== 'boolean') state.holidayConfig.showName = true;
+        state.holidayConfig.color = normalizeHex(state.holidayConfig.color, '#E11D48');
+        return state.holidayConfig;
+      }
+
+      function formatHolidayName(rawName) {
+        let name = String(rawName || '').trim();
+        if (!name) return '';
+        name = name
+          .replace(/^1월\s*1일$/, '신정')
+          .replace(/^새해$/, '신정')
+          .replace(/^기독탄신일$/, '성탄절')
+          .replace(/^크리스마스$/, '성탄절')
+          .replace(/^부처님\s*오신\s*날$/, '부처님오신날')
+          .replace(/^대체공휴일\(.+?\)$/, '대체공휴일');
+        return name;
+      }
+
+      function buildFallbackForYear(year) {
+        const map = {};
+        Object.entries(FIXED_SOLAR_KR).forEach(([mmdd, label]) => {
+          map[`${year}-${mmdd}`] = label;
+        });
+        const extra = FALLBACK_EXTRA_BY_YEAR[year];
+        if (extra) Object.assign(map, extra);
+        return map;
+      }
+
+      function loadCachedYearFromLocalStorage(year) {
+        try {
+          const raw = localStorage.getItem(CACHE_PREFIX + year);
+          if (!raw) return null;
+          const parsed = JSON.parse(raw);
+          // 30일 이내 캐시만 유효 (임시공휴일 추가 반영)
+          if (parsed && parsed.map && (Date.now() - Number(parsed.ts || 0)) < 30 * 86400000) {
+            return parsed.map;
+          }
+        } catch (e) {}
+        return null;
+      }
+
+      function saveYearToLocalStorage(year, map) {
+        try {
+          localStorage.setItem(CACHE_PREFIX + year, JSON.stringify({ ts: Date.now(), map }));
+        } catch (e) {}
+      }
+
+      async function fetchKoreanHolidaysForYear(year) {
+        const yr = Number(year);
+        if (!yr || yr < 2000 || yr > 2100) return;
+        if (yearFetchInFlight.has(yr)) return;
+        yearFetchInFlight.add(yr);
+
+        try {
+          let loadedMap = null;
+
+          // 1순위: 한국 특일정보 기반 JSON (대체공휴일·임시공휴일 포함, 한국어)
+          try {
+            const res = await fetch(`https://holidays.hyunbin.page/${yr}.json`);
+            if (res.ok) {
+              const json = await res.json();
+              if (json && typeof json === 'object' && !Array.isArray(json)) {
+                const tmp = {};
+                Object.entries(json).forEach(([dk, names]) => {
+                  if (!/^\d{4}-\d{2}-\d{2}$/.test(dk)) return;
+                  const arr = Array.isArray(names) ? names : [names];
+                  const formatted = arr.map(formatHolidayName).filter(Boolean);
+                  if (formatted.length > 0) {
+                    tmp[dk] = Array.from(new Set(formatted)).join('·');
+                  }
+                });
+                if (Object.keys(tmp).length > 0) loadedMap = tmp;
+              }
+            }
+          } catch (e) {}
+
+          // 2순위: Nager.Date 공개 API 폴백
+          if (!loadedMap) {
+            try {
+              const res2 = await fetch(`https://date.nager.at/api/v3/PublicHolidays/${yr}/KR`);
+              if (res2.ok) {
+                const arr = await res2.json();
+                if (Array.isArray(arr) && arr.length > 0) {
+                  const tmp = {};
+                  arr.forEach((item) => {
+                    if (!item?.date) return;
+                    const nm = formatHolidayName(item.localName || item.name);
+                    if (nm) tmp[item.date] = tmp[item.date] ? `${tmp[item.date]}·${nm}` : nm;
+                  });
+                  if (Object.keys(tmp).length > 0) loadedMap = tmp;
+                }
+              }
+            } catch (e) {}
+          }
+
+          if (loadedMap) {
+            yearHolidayMap.set(yr, loadedMap);
+            saveYearToLocalStorage(yr, loadedMap);
+            decorateAllCalendarsWithHolidays();
+          }
+        } finally {
+          yearFetchInFlight.delete(yr);
+        }
+      }
+
+      function getHolidayNameForDate(ymd) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(String(ymd || ''))) return '';
+        const yr = Number(ymd.slice(0, 4));
+
+        if (!yearHolidayMap.has(yr)) {
+          const cached = loadCachedYearFromLocalStorage(yr);
+          if (cached) {
+            yearHolidayMap.set(yr, cached);
+          } else {
+            yearHolidayMap.set(yr, buildFallbackForYear(yr));
+            fetchKoreanHolidaysForYear(yr);
+          }
+        }
+        return yearHolidayMap.get(yr)?.[ymd] || '';
+      }
+
+      // 1) CSS 변수 및 스타일 주입
+      function syncHolidayStyles() {
+        const cfg = ensureHolidayConfig();
+        document.documentElement.style.setProperty('--kr-holiday-color', cfg.color);
+
+        let st = document.getElementById('kr-holiday-patch-styles');
+        if (!st) {
+          st = document.createElement('style');
+          st.id = 'kr-holiday-patch-styles';
+          document.head.appendChild(st);
+        }
+        st.textContent = `
+          #desktop-root .kr-holiday-num {
+            color: var(--kr-holiday-color, #E11D48) !important;
+            font-weight: 700 !important;
+          }
+          #desktop-root .kr-holiday-name-badge {
+            display: inline-block !important;
+            max-width: 100% !important;
+            font-size: 9px !important;
+            line-height: 1.15 !important;
+            font-weight: 700 !important;
+            color: var(--kr-holiday-color, #E11D48) !important;
+            white-space: nowrap !important;
+            overflow: hidden !important;
+            text-overflow: ellipsis !important;
+            letter-spacing: -0.03em !important;
+            pointer-events: none !important;
+            margin-left: 3px !important;
+            vertical-align: middle !important;
+          }
+          @media (max-width: 640px) {
+            #desktop-root .kr-holiday-name-badge {
+              font-size: 7.5px !important;
+              margin-left: 1.5px !important;
+            }
+          }
+        `;
+      }
+
+      function extractDateFromCell(cell) {
+        if (!cell) return '';
+        if (cell.dataset?.date) return cell.dataset.date;
+        const raw = cell.getAttribute('data-date') || cell.getAttribute('onclick') || '';
+        const m = raw.match(/(\d{4}-\d{2}-\d{2})/);
+        if (m) return m[1];
+        const sub = cell.querySelector('[data-date], [onclick*="-"]');
+        if (sub) {
+          const sRaw = sub.getAttribute('data-date') || sub.getAttribute('onclick') || '';
+          const sm = sRaw.match(/(\d{4}-\d{2}-\d{2})/);
+          if (sm) return sm[1];
+        }
+        return '';
+      }
+
+      // 셀 내부에서 날짜 숫자('1'~'31')를 표시하는 엘리먼트 탐색
+      function findDayNumberElement(cell, dayNumStr) {
+        const header = cell.firstElementChild;
+        if (!header) return null;
+
+        const candidates = [header, ...Array.from(header.querySelectorAll('span, div, button'))];
+        for (const el of candidates) {
+          if (el.classList.contains('kr-holiday-name-badge')) continue;
+          const ownText = Array.from(el.childNodes)
+            .filter(n => n.nodeType === 3)
+            .map(n => n.nodeValue.trim())
+            .join('');
+          if (ownText === dayNumStr) return el;
+        }
+        return null;
+      }
+
+      function decorateCalendarCells(cells, isMiniCal) {
+        const cfg = ensureHolidayConfig();
+
+        cells.forEach((cell) => {
+          // 기존 공휴일 표시 초기화
+          cell.querySelectorAll('.kr-holiday-name-badge').forEach(b => b.remove());
+          cell.querySelectorAll('.kr-holiday-num').forEach(n => n.classList.remove('kr-holiday-num'));
+          if (cell.dataset.krHolidayTitle) {
+            if (cell.getAttribute('title') === cell.dataset.krHolidayTitle) {
+              cell.removeAttribute('title');
+            }
+            delete cell.dataset.krHolidayTitle;
+          }
+
+          if (!cfg.enabled) return;
+
+          const ymd = extractDateFromCell(cell);
+          if (!ymd) return;
+          const holidayName = getHolidayNameForDate(ymd);
+          if (!holidayName) return;
+
+          const dayNumStr = String(Number(ymd.slice(8, 10)));
+          const numEl = findDayNumberElement(cell, dayNumStr);
+
+          if (numEl) {
+            // 오늘(today) 진한 배경 원형 배지가 적용된 경우 흰 글자 가독성 유지
+            const cls = numEl.className || '';
+            const isSolidTodayBadge = /\baccent-pill\b|\btext-white\b/.test(cls);
+            if (!isSolidTodayBadge) {
+              numEl.classList.add('kr-holiday-num');
+            }
+
+            if (!isMiniCal && cfg.showName) {
+              const badge = document.createElement('span');
+              badge.className = 'kr-holiday-name-badge';
+              badge.textContent = holidayName;
+              numEl.insertAdjacentElement('afterend', badge);
+            }
+          }
+
+          cell.dataset.krHolidayTitle = `🇰🇷 ${holidayName}`;
+          cell.setAttribute('title', `🇰🇷 ${holidayName}`);
+        });
+      }
+
+      function decorateAllCalendarsWithHolidays() {
+        if (isDecorating) return;
+        isDecorating = true;
+        try {
+          syncHolidayStyles();
+          const diaryEl = document.getElementById('diary-content');
+          if (diaryEl) {
+            const monthlyCells = Array.from(diaryEl.querySelectorAll('.diary-monthly-cell'));
+            if (monthlyCells.length > 0) decorateCalendarCells(monthlyCells, false);
+          }
+          const miniEl = document.getElementById('desk-widget-minical');
+          if (miniEl) {
+            const miniCells = Array.from(miniEl.querySelectorAll('.minical-day-cell'));
+            if (miniCells.length > 0) decorateCalendarCells(miniCells, true);
+          }
+        } finally {
+          isDecorating = false;
+        }
+      }
+
+      // 2) 설정 모달(#settings-modal)에 공휴일 ON/OFF & 날짜 색상 선택 카드 주입
+      window.setHolidayConfigOption = function (key, value) {
+        const cfg = ensureHolidayConfig();
+        if (key === 'color') {
+          cfg.color = normalizeHex(value, '#E11D48');
+          const picker = document.getElementById('holiday-color-picker');
+          const hexInp = document.getElementById('holiday-color-hex');
+          if (picker && picker.value.toUpperCase() !== cfg.color) picker.value = cfg.color;
+          if (hexInp && document.activeElement !== hexInp) hexInp.value = cfg.color;
+        } else {
+          cfg[key] = Boolean(value);
+        }
+
+        if (typeof saveState === 'function') saveState();
+        decorateAllCalendarsWithHolidays();
+        renderHolidaySettingsCard();
+      };
+
+      window.onHolidayHexManualInput = function (val) {
+        const trimmed = String(val || '').trim();
+        if (/^#?[0-9a-fA-F]{6}$/.test(trimmed)) {
+          setHolidayConfigOption('color', trimmed);
+        }
+      };
+
+      function renderHolidaySettingsCard() {
+        const modal = document.getElementById('settings-modal');
+        if (!modal) return;
+
+        // 설정 모달 내부 스크롤 본문 컨테이너 탐색
+        const host =
+          document.getElementById('custom-font-upload-box')?.parentElement?.parentElement ||
+          document.getElementById('wallpaper-pattern-grid')?.parentElement?.parentElement ||
+          modal.querySelector('.os-window');
+        if (!host) return;
+
+        let box = document.getElementById('kr-holiday-settings-card');
+        if (!box) {
+          box = document.createElement('div');
+          box.id = 'kr-holiday-settings-card';
+          box.className = 'p-3.5 rounded-xl cozy-sub-card space-y-3 mt-3';
+          host.appendChild(box);
+        }
+
+        const cfg = ensureHolidayConfig();
+        box.innerHTML = `
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p class="text-xs sm:text-sm font-bold">🗓️ 대한민국 매년 공휴일 자동 표시</p>
+              <p class="text-[11px]" style="color: var(--ink-soft);">설날·추석·대체공휴일까지 매년 자동으로 달력에 표시합니다.</p>
+            </div>
+            <label class="inline-flex items-center gap-1.5 text-xs font-bold cursor-pointer">
+              <input type="checkbox" ${cfg.enabled ? 'checked' : ''}
+                     onchange="setHolidayConfigOption('enabled', this.checked)"
+                     class="w-4 h-4 cursor-pointer" style="accent-color: var(--accent);" />
+              <span>${cfg.enabled ? '표시 ON' : '끄기'}</span>
+            </label>
+          </div>
+
+          ${cfg.enabled ? `
+            <div class="pt-2.5 space-y-2.5 text-xs" style="border-top: 1px solid var(--line-subtle);">
+              <label class="flex items-center justify-between gap-2 cursor-pointer">
+                <span class="font-bold" style="color: var(--ink-mid);">먼슬리 달력에 공휴일 이름 함께 표시 (예: 삼일절, 어린이날)</span>
+                <input type="checkbox" ${cfg.showName ? 'checked' : ''}
+                       onchange="setHolidayConfigOption('showName', this.checked)"
+                       class="w-4 h-4 cursor-pointer" style="accent-color: var(--accent);" />
+              </label>
+
+              <div class="space-y-2">
+                <div class="flex items-center justify-between">
+                  <span class="font-bold" style="color: var(--ink-mid);">공휴일 날짜 · 이름 색상</span>
+                  <span class="text-[11px] font-bold" style="color: ${esc(cfg.color)};">미리보기: 25 성탄절</span>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                  <input id="holiday-color-picker" type="color" value="${esc(cfg.color)}"
+                         oninput="setHolidayConfigOption('color', this.value)"
+                         class="w-9 h-8 rounded-lg cursor-pointer bg-white p-0.5 shrink-0"
+                         style="border: 1px solid var(--border-soft);" title="공휴일 날짜 색상 자유 선택" />
+                  <input id="holiday-color-hex" type="text" maxlength="7" value="${esc(cfg.color)}" spellcheck="false"
+                         oninput="onHolidayHexManualInput(this.value)"
+                         class="w-24 px-2.5 py-1 rounded-lg theme-input text-xs font-bold tabular-nums uppercase" />
+
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    ${COLOR_PRESETS.map(p => `
+                      <button type="button" onclick="setHolidayConfigOption('color', '${p.hex}')"
+                              title="${p.name}"
+                              class="w-6 h-6 rounded-full transition-transform ${p.hex === cfg.color ? 'scale-110' : 'opacity-80 hover:opacity-100'}"
+                              style="background-color:${p.hex}; border:${p.hex === cfg.color ? '2px solid var(--ink-dark)' : '1px solid rgba(0,0,0,0.15)'};"></button>
+                    `).join('')}
+                  </div>
+                </div>
+              </div>
+            </div>
+          ` : ''}
+        `;
+      }
+
+      // 3) 기존 달력·설정·테마 렌더링 함수 후킹
+      ['renderDiary', 'renderMonthly', 'renderMiniCalWidget', 'renderDesktopWidgets'].forEach((fnName) => {
+        const orig = window[fnName];
+        if (typeof orig === 'function' && !orig.__krHolidayHooked) {
+          window[fnName] = function () {
+            const ret = orig.apply(this, arguments);
+            decorateAllCalendarsWithHolidays();
+            return ret;
+          };
+          window[fnName].__krHolidayHooked = true;
+        }
+      });
+
+      const origOpenSettings = window.openSettingsModal;
+      if (typeof origOpenSettings === 'function' && !origOpenSettings.__krHolidayHooked) {
+        window.openSettingsModal = function () {
+          const ret = origOpenSettings.apply(this, arguments);
+          setTimeout(renderHolidaySettingsCard, 30);
+          return ret;
+        };
+        window.openSettingsModal.__krHolidayHooked = true;
+      }
+
+      function bootKoreanHolidayPatch() {
+        syncHolidayStyles();
+        const thisYear = new Date().getFullYear();
+        getHolidayNameForDate(`${thisYear}-01-01`);
+        getHolidayNameForDate(`${thisYear + 1}-01-01`);
+        decorateAllCalendarsWithHolidays();
+
+        const diaryEl = document.getElementById('diary-content');
+        if (diaryEl) {
+          new MutationObserver(() => {
+            if (!isDecorating) decorateAllCalendarsWithHolidays();
+          }).observe(diaryEl, { childList: true });
+        }
+        const miniEl = document.getElementById('desk-widget-minical');
+        if (miniEl) {
+          new MutationObserver(() => {
+            if (!isDecorating) decorateAllCalendarsWithHolidays();
+          }).observe(miniEl, { childList: true, subtree: true });
+        }
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bootKoreanHolidayPatch);
+      } else {
+        bootKoreanHolidayPatch();
+      }
+    })();
 
   </script>
 </body>
