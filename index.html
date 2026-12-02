@@ -33198,7 +33198,7 @@
       else bootMultiDayPatch();
     })();
 
-    // ==================== [하이브리드 실시간 동기화 패치] Firebase 실시간 DB + 구글 드라이브 사진 WebP 압축 저장 ====================
+    // ==================== [하이브리드 실시간 동기화 패치 v2] 프로필 모달 통합 + Firebase 실시간 DB + 드라이브 사진 압축 ====================
     (function applyFirebaseRealtimeHybridSyncPatch() {
       // ✅ 본인의 Firebase 설정값이 입력되어 있습니다.
       const FIREBASE_CONFIG = {
@@ -33227,6 +33227,8 @@
       let userInteracted = false;
       let pushTimer = null;
       let photoCacheDbPromise = null;
+      let currentSyncMode = 'off'; // 'off' | 'connecting' | 'live' | 'saving' | 'error'
+      let lastSyncTimeText = '';
 
       // 모듈별 마지막 동기화 해시 (변경된 모듈만 핀포인트 업로드 → 서버비 최소화!)
       const lastModuleHashes = new Map();
@@ -33237,6 +33239,19 @@
       const markInteracted = () => { userInteracted = true; };
       window.addEventListener('pointerdown', markInteracted, { passive: true });
       window.addEventListener('keydown', markInteracted, { passive: true });
+
+      const esc = (s) => (typeof escapeHtml === 'function'
+        ? escapeHtml(String(s ?? ''))
+        : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
+
+      function formatNowTime() {
+        const d = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}.${pad(d.getMonth() + 1)}.${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      }
+
+      // 혹시 이전 버전의 시작 메뉴 중복 카드가 남아있다면 즉시 제거
+      document.getElementById('firebase-realtime-sync-card')?.remove();
 
       // ---------------- 1. Firebase SDK 자동 로드 ----------------
       function loadScriptOnce(src) {
@@ -33314,13 +33329,11 @@
       }
 
       async function getValidDriveToken() {
-        // 1) 기존 영구 로그인 런타임 토큰 확인
         if (typeof googleCloudRuntime !== 'undefined' && googleCloudRuntime?.accessToken) {
           if (!googleCloudRuntime.expiresAt || Date.now() < googleCloudRuntime.expiresAt - 60000) {
             return googleCloudRuntime.accessToken;
           }
         }
-        // 2) 세션 저장 토큰 확인
         try {
           const raw = sessionStorage.getItem(DRIVE_TOKEN_KEY);
           if (raw) {
@@ -33328,7 +33341,6 @@
             if (parsed.token && Date.now() < parsed.expiresAt) return parsed.token;
           }
         } catch (e) {}
-        // 3) 기존 Cloudflare Worker 리프레시 토큰이 있으면 팝업 없이 자동 연장
         try {
           const rt = localStorage.getItem('cozy_google_refresh_token_v1');
           if (rt) {
@@ -33365,7 +33377,6 @@
             ctx.drawImage(img, 0, 0, width, height);
             cvs.toBlob((blob) => {
               if (blob) return resolve(blob);
-              // 구형 브라우저 WebP 미지원 시 JPEG 압축 폴백
               cvs.toBlob((jpgBlob) => resolve(jpgBlob), 'image/jpeg', 0.8);
             }, 'image/webp', PHOTO_QUALITY);
           };
@@ -33415,14 +33426,12 @@
         if (photoFetchInFlight.has(fileId)) return photoFetchInFlight.get(fileId);
 
         const job = (async () => {
-          // 1) 기기 로컬 캐시에서 먼저 0초 로드
           const cached = await getCachedPhotoBlob(fileId);
           if (cached) {
             const url = URL.createObjectURL(cached);
             photoBlobUrlMap.set(fileId, url);
             return url;
           }
-          // 2) 캐시에 없으면 개인 구글 드라이브에서 내려받아 캐시
           const token = await getValidDriveToken();
           if (!token) return '';
           try {
@@ -33446,7 +33455,6 @@
         return job;
       }
 
-      // 화면의 <img src="gdrive://..."> 태그를 자동으로 실제 사진 URL로 치환
       function hydrateGdriveImagesInDOM(root = document.body) {
         if (!root) return;
         const imgs = root.querySelectorAll('img[src^="gdrive://"]');
@@ -33459,7 +33467,6 @@
           if (photoBlobUrlMap.has(fileId)) {
             img.src = photoBlobUrlMap.get(fileId);
           } else {
-            // 로딩 중 깨진 이미지 아이콘 방지용 투명 1px
             img.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
             resolveGdrivePhotoUrl(fileId).then((url) => {
               if (url && img.dataset.gdriveId === fileId) {
@@ -33470,7 +33477,6 @@
         });
       }
 
-      // 객체 안의 모든 data:image/... 사진을 찾아 압축 후 구글 드라이브로 자동 분리
       async function offloadBase64ImagesInState(node) {
         if (!node || typeof node !== 'object') return false;
         let changed = false;
@@ -33504,7 +33510,6 @@
         const mods = {};
         if (!st || typeof st !== 'object') return mods;
 
-        // 1) 일기(daily)는 'daily_YYYY-MM' 월별 조각으로 분리 (1MB 한도 영구 방지)
         const dailyByMonth = {};
         const dailyObj = st.daily || {};
         for (const dk of Object.keys(dailyObj)) {
@@ -33516,7 +33521,6 @@
           mods[`daily_${ym}`] = { daily: dailyByMonth[ym] };
         }
 
-        // 2) 기능별 독립 모듈 (한 앱을 수정해도 다른 앱 데이터는 건드리지 않음)
         const groups = {
           mod_profile: ['profile', 'theme', 'font', 'wallpaper', 'customLook', 'osExtras', 'desktopBookmarks', 'stickies', 'widgets', 'layout'],
           mod_diary_meta: ['events', 'categories', 'trackers', 'ddays', 'savedPins', 'todos', 'weeklyTodos', 'weekly', 'diary'],
@@ -33536,7 +33540,6 @@
           mods[modId] = slice;
         }
 
-        // 기타 확장 키가 있으면 mod_extra에 보관
         const extra = {};
         for (const k of Object.keys(st)) {
           if (!assignedKeys.has(k)) extra[k] = st[k];
@@ -33551,7 +33554,6 @@
         if (modId.startsWith('daily_')) {
           if (!state.daily || typeof state.daily !== 'object') state.daily = {};
           const incomingDaily = payload.daily || {};
-          // 해당 월의 기존 키를 최신 원격 데이터로 갱신
           const ymPrefix = modId.replace('daily_', '');
           if (/^\d{4}-\d{2}$/.test(ymPrefix)) {
             for (const oldDk of Object.keys(state.daily)) {
@@ -33581,7 +33583,6 @@
       async function pushChangedModulesToFirestore(forceAll = false) {
         if (!fbDb || !currentFbUser || isApplyingRemote) return;
 
-        // 1) 새로 추가된 대용량 base64 사진이 있으면 먼저 WebP 압축 + 구글 드라이브 업로드
         const offloaded = await offloadBase64ImagesInState(state);
         if (offloaded && typeof origSaveState === 'function') {
           isApplyingRemote = true;
@@ -33595,7 +33596,6 @@
         const writes = [];
         for (const [modId, payload] of Object.entries(modules)) {
           const jsonStr = JSON.stringify(payload);
-          // 950KB 안전 체크 (사진이 분리되어 평소에는 몇 KB 수준)
           if (jsonStr.length > 950000) continue;
           if (!forceAll && lastModuleHashes.get(modId) === jsonStr) continue;
 
@@ -33610,15 +33610,25 @@
         }
 
         if (writes.length > 0) {
-          updateRealtimeBadge('saving');
+          setSyncModeUI('saving');
           try {
             await Promise.all(writes);
-            updateRealtimeBadge('live');
+            lastSyncTimeText = formatNowTime();
+            setSyncModeUI('live');
           } catch (e) {
-            updateRealtimeBadge('error');
+            setSyncModeUI('error');
           }
+        } else if (forceAll) {
+          lastSyncTimeText = formatNowTime();
+          setSyncModeUI('live');
         }
       }
+
+      window.forceSyncRealtimeNow = async function () {
+        if (!currentFbUser) return;
+        await pushChangedModulesToFirestore(true);
+        if (typeof showToast === 'function') showToast('⚡ 모든 기록이 최신 상태로 동기화되었습니다!');
+      };
 
       function scheduleRealtimePush() {
         if (!currentFbUser || isApplyingRemote || !userInteracted) return;
@@ -33632,16 +33642,15 @@
         if (unsubModules) { unsubModules(); unsubModules = null; }
         if (!fbDb || !user) return;
 
-        updateRealtimeBadge('connecting');
+        setSyncModeUI('connecting');
         const colRef = fbDb.collection('users').doc(user.uid).collection('modules');
         let isFirstSnapshot = true;
 
         unsubModules = colRef.onSnapshot((snapshot) => {
-          // 클라우드가 완전히 비어있는 최초 사용자라면 현재 로컬 데이터를 최초 업로드
           if (isFirstSnapshot && snapshot.empty) {
             isFirstSnapshot = false;
             pushChangedModulesToFirestore(true).then(() => {
-              if (typeof showToast === 'function') showToast('⚡ 실시간 클라우드 동기화가 시작되었습니다!');
+              if (typeof showToast === 'function') showToast('⚡ 실시간 자동 동기화가 시작되었습니다!');
             });
             return;
           }
@@ -33653,7 +33662,6 @@
             const data = doc.data();
             if (!data || !data.payload) return;
 
-            // 내가 방금 쓴 문서가 되돌아온 것이면 스킵
             if (!isFirstSnapshot && (doc.metadata.hasPendingWrites || data.updatedBy === CLIENT_ID)) {
               return;
             }
@@ -33667,7 +33675,8 @@
           });
 
           isFirstSnapshot = false;
-          updateRealtimeBadge('live');
+          lastSyncTimeText = formatNowTime();
+          setSyncModeUI('live');
 
           if (appliedAny) {
             isApplyingRemote = true;
@@ -33681,25 +33690,24 @@
             }
           }
         }, () => {
-          updateRealtimeBadge('error');
+          setSyncModeUI('error');
         });
       }
 
-      // ---------------- 7. 구글 실시간 로그인 / 로그아웃 ----------------
+      // ---------------- 7. 통합 구글 로그인 / 로그아웃 ----------------
       window.signInFirebaseRealtimeGoogle = async function () {
         if (!fbAuth) {
-          if (typeof showToast === 'function') showToast('Firebase 초기화 중입니다. 잠시 후 다시 눌러주세요.');
+          if (typeof showToast === 'function') showToast('실시간 동기화 준비 중입니다. 잠시 후 다시 눌러주세요.');
           return;
         }
         try {
           const provider = new firebase.auth.GoogleAuthProvider();
-          // 개인 구글 드라이브 사진 저장 권한도 함께 1회 허용
           provider.addScope('https://www.googleapis.com/auth/drive.appdata');
           const res = await fbAuth.signInWithPopup(provider);
           if (res?.credential?.accessToken) {
             saveDriveToken(res.credential.accessToken, 3500);
           }
-          if (typeof showToast === 'function') showToast('⚡ 실시간 자동 동기화 계정에 연결되었습니다!');
+          if (typeof showToast === 'function') showToast('⚡ Google 실시간 자동 동기화에 연결되었습니다!');
         } catch (e) {
           if (typeof showToast === 'function') showToast('구글 로그인 실패: ' + (e?.message || '팝업 차단 또는 승인된 도메인을 확인해 주세요.'));
         }
@@ -33707,66 +33715,181 @@
 
       window.signOutFirebaseRealtimeGoogle = async function () {
         if (!fbAuth) return;
-        if (!window.confirm('실시간 동기화 계정에서 로그아웃할까요?')) return;
+        if (!window.confirm('Google 계정에서 로그아웃할까요?\n(이 기기의 기록은 그대로 남아있습니다.)')) return;
         if (unsubModules) { unsubModules(); unsubModules = null; }
         await fbAuth.signOut();
         lastModuleHashes.clear();
-        updateRealtimeBadge('off');
+
+        // 기존 구형 드라이브 세션도 함께 깨끗하게 정리
+        try {
+          localStorage.removeItem('cozy_google_refresh_token_v1');
+          localStorage.removeItem('cozy_google_session_v1');
+          sessionStorage.removeItem(DRIVE_TOKEN_KEY);
+        } catch (e) {}
+        if (typeof googleCloudRuntime !== 'undefined' && googleCloudRuntime) {
+          googleCloudRuntime.accessToken = '';
+          googleCloudRuntime.user = null;
+          googleCloudRuntime.status = 'disconnected';
+        }
+
+        setSyncModeUI('off');
         if (typeof showToast === 'function') showToast('로그아웃되었습니다.');
       };
 
-      // ---------------- 8. UI 상태 배지 (시작 메뉴 상단 실시간 상태 표시) ----------------
-      function updateRealtimeBadge(mode) {
-        const startPopover = document.getElementById('start-menu-popover');
-        if (!startPopover) return;
+      // ---------------- 8. 프로필 모달(#profile-account-modal) 하단 카드 단일 통합 렌더링 ----------------
+      function findProfileGoogleCard() {
+        const modal = document.getElementById('profile-account-modal');
+        if (!modal) return null;
 
-        let box = document.getElementById('firebase-realtime-sync-card');
-        if (!box) {
-          box = document.createElement('div');
-          box.id = 'firebase-realtime-sync-card';
-          box.className = 'p-2.5 rounded-xl cozy-sub-card flex items-center justify-between gap-2 text-xs';
-          startPopover.prepend(box);
+        const marked = modal.querySelector('[data-fb-unified-auth-card="1"]');
+        if (marked) return marked;
+
+        const direct = modal.querySelector('#profile-google-section, #profile-cloud-section, #profile-auth-box');
+        if (direct) {
+          direct.dataset.fbUnifiedAuthCard = '1';
+          return direct;
         }
 
+        const win = modal.querySelector('.os-window') || modal;
+        const candidates = Array.from(win.querySelectorAll('.cozy-card, .cozy-sub-card, .rounded-2xl, .rounded-xl'));
+        const found = candidates.find((el) => {
+          if (el === win) return false;
+          const txt = el.textContent || '';
+          if (txt.includes('내 컴퓨터 프로필 꾸미기')) return false;
+          return (
+            txt.includes('구글 드라이브') ||
+            txt.includes('지금 백업') ||
+            txt.includes('드라이브에서 불러오기') ||
+            txt.includes('Google 로그인') ||
+            txt.includes('구글 로그인') ||
+            txt.includes('동기화 ON')
+          );
+        });
+
+        if (!found) return null;
+
+        // 내부 작은 박스가 잡혔다면 프로필 꾸미기 카드와 같은 레벨의 바깥 카드로 이동
+        let target = found;
+        while (target && target.parentElement && target.parentElement !== win) {
+          if ((target.parentElement.textContent || '').includes('내 컴퓨터 프로필 꾸미기')) break;
+          target = target.parentElement;
+        }
+        target.dataset.fbUnifiedAuthCard = '1';
+        return target;
+      }
+
+      function renderUnifiedProfileAuthCard() {
+        // 시작 메뉴 상단 중복 카드가 있다면 항상 제거
+        document.getElementById('firebase-realtime-sync-card')?.remove();
+
+        const modal = document.getElementById('profile-account-modal');
+        if (!modal) return;
+
+        // 모달 상단 부제도 실시간 동기화에 맞게 자연스럽게 갱신
+        Array.from(modal.querySelectorAll('p')).forEach((p) => {
+          if ((p.textContent || '').includes('구글 드라이브 자동 백업')) {
+            p.textContent = '실시간 자동 동기화 · 내 컴퓨터 프로필 꾸미기';
+          }
+        });
+
+        const card = findProfileGoogleCard();
+        if (!card) return;
+
+        const googleLogoSvg = `
+          <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24">
+            <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/>
+            <path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.615 24 12.255 24z"/>
+            <path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 0 0 0 10.76l3.98-3.09z"/>
+            <path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.64 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"/>
+          </svg>
+        `;
+
         if (!currentFbUser) {
-          box.innerHTML = `
-            <div class="min-w-0">
-              <p class="font-bold text-[11.5px]">⚡ 실시간 자동 동기화</p>
-              <p class="text-[10px]" style="color: var(--ink-soft);">로그인 시 전 기기 0.3초 자동 반영</p>
+          card.innerHTML = `
+            <div class="space-y-3">
+              <div class="flex items-center gap-2.5">
+                ${googleLogoSvg}
+                <div class="min-w-0 flex-1">
+                  <p class="text-sm font-bold">Google 계정으로 실시간 동기화</p>
+                  <p class="text-[11px] mt-0.5" style="color: var(--ink-soft);">
+                    한 번 로그인하면 폰 · 회사 · 집 PC에서 0.3초 만에 자동 반영돼요.
+                  </p>
+                </div>
+              </div>
+              <button type="button" onclick="signInFirebaseRealtimeGoogle()"
+                      class="w-full py-2.5 px-4 rounded-xl cozy-btn accent-btn text-xs sm:text-sm font-bold flex items-center justify-center gap-2">
+                <span>⚡ Google 로그인하고 실시간 동기화 켜기</span>
+              </button>
             </div>
-            <button type="button" onclick="signInFirebaseRealtimeGoogle()"
-                    class="px-2.5 py-1.5 rounded-lg cozy-btn accent-btn text-[11px] font-bold shrink-0">
-              Google 연결
-            </button>
           `;
           return;
         }
 
-        const statusMap = {
-          live: { dot: '#10B981', text: '실시간 연동 중' },
-          saving: { dot: '#F59E0B', text: '자동 반영 중...' },
-          connecting: { dot: '#3B82F6', text: '연결 중...' },
-          error: { dot: '#EF4444', text: '재연결 필요' },
-          off: { dot: '#9CA3AF', text: '연결 해제' }
+        const badgeStyles = {
+          live: { bg: '#D1FAE5', fg: '#047857', label: '실시간 ON' },
+          saving: { bg: '#FEF3C7', fg: '#B45309', label: '반영 중...' },
+          connecting: { bg: '#DBEAFE', fg: '#1D4ED8', label: '연결 중...' },
+          error: { bg: '#FEE2E2', fg: '#B91C1C', label: '재연결 필요' },
+          off: { bg: '#F3F4F6', fg: '#4B5563', label: '연결 해제' }
         };
-        const st = statusMap[mode] || statusMap.live;
+        const b = badgeStyles[currentSyncMode] || badgeStyles.live;
 
-        box.innerHTML = `
-          <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-1.5">
-              <span class="w-2 h-2 rounded-full shrink-0" style="background-color:${st.dot};"></span>
-              <span class="font-bold text-[11px] truncate">${st.text}</span>
+        card.innerHTML = `
+          <div class="space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2.5 min-w-0">
+                ${googleLogoSvg}
+                <div class="min-w-0">
+                  <p class="text-sm font-bold truncate">${esc(currentFbUser.email || currentFbUser.displayName || 'Google 계정')}</p>
+                  <p class="text-[11px] mt-0.5 tabular-nums" style="color: var(--ink-soft);">
+                    ⚡ ${lastSyncTimeText ? `최근 자동 반영: ${esc(lastSyncTimeText)}` : '모든 기기 실시간 연동 중'}
+                  </p>
+                </div>
+              </div>
+              <span class="px-2.5 py-1 rounded-full text-[11px] font-bold shrink-0"
+                    style="background-color:${b.bg}; color:${b.fg};">
+                ${b.label}
+              </span>
             </div>
-            <p class="text-[10px] truncate mt-0.5" style="color: var(--ink-soft);">${currentFbUser.email || currentFbUser.displayName || ''}</p>
+
+            <div class="p-2.5 rounded-xl cozy-sub-card text-[11px] leading-relaxed" style="color: var(--ink-mid);">
+              ✨ <b>실시간 자동 반영 활성화됨</b> — 별도 백업 버튼 없이 수정 즉시 모든 기기에 반영되며, 사진은 자동 압축 후 개인 구글 드라이브에 안전하게 저장됩니다.
+            </div>
+
+            <div class="flex items-center justify-between gap-2 pt-0.5">
+              <button type="button" onclick="forceSyncRealtimeNow()"
+                      class="px-3 py-1.5 rounded-xl cozy-btn text-xs font-bold">
+                🔄 지금 상태 확인
+              </button>
+              <button type="button" onclick="signOutFirebaseRealtimeGoogle()"
+                      class="px-3.5 py-1.5 rounded-xl cozy-btn text-xs font-bold text-rose-500">
+                로그아웃
+              </button>
+            </div>
           </div>
-          <button type="button" onclick="signOutFirebaseRealtimeGoogle()"
-                  class="px-2 py-1 rounded-lg cozy-btn text-[10.5px] font-bold shrink-0">
-            로그아웃
-          </button>
         `;
       }
 
-      // ---------------- 9. 기존 저장/통짜 백업 함수 후킹 ----------------
+      // 시작 메뉴 상단의 기존 프로필 버튼 상태도 실시간 연동 상태에 맞춰 동기화
+      function syncStartProfileButtonStatus() {
+        document.getElementById('firebase-realtime-sync-card')?.remove();
+        if (typeof googleCloudRuntime !== 'undefined' && googleCloudRuntime && currentFbUser) {
+          googleCloudRuntime.user = {
+            email: currentFbUser.email || '',
+            name: currentFbUser.displayName || '',
+            picture: currentFbUser.photoURL || ''
+          };
+          googleCloudRuntime.status = 'connected';
+        }
+      }
+
+      function setSyncModeUI(mode) {
+        currentSyncMode = mode;
+        syncStartProfileButtonStatus();
+        renderUnifiedProfileAuthCard();
+      }
+
+      // ---------------- 9. 기존 저장/모달/백업 함수 후킹 ----------------
       const origSaveState = window.saveState;
       if (typeof origSaveState === 'function' && !origSaveState.__fbRealtimeHooked) {
         window.saveState = function () {
@@ -33776,6 +33899,21 @@
         };
         window.saveState.__fbRealtimeHooked = true;
       }
+
+      ['renderProfileModal', 'openProfileModal', 'renderStartMenu', 'updateStartProfileUI'].forEach((fnName) => {
+        const orig = window[fnName];
+        if (typeof orig === 'function' && !orig.__fbProfileUnifiedHooked) {
+          window[fnName] = function () {
+            const ret = orig.apply(this, arguments);
+            setTimeout(() => {
+              syncStartProfileButtonStatus();
+              renderUnifiedProfileAuthCard();
+            }, 0);
+            return ret;
+          };
+          window[fnName].__fbProfileUnifiedHooked = true;
+        }
+      });
 
       // Firebase 실시간 연동이 켜져 있을 때는 옛날 통짜 구글 드라이브 덮어쓰기 비활성화
       ['syncUploadStateToGoogleDrive', 'syncDownloadStateFromGoogleDrive'].forEach((fnName) => {
@@ -33792,15 +33930,15 @@
         }
       });
 
-      // DOM에 새 이미지가 렌더링될 때마다 gdrive:// 사진 자동 복원
       const imgObserver = new MutationObserver(() => hydrateGdriveImagesInDOM(document.body));
 
       async function bootFirebaseHybridSync() {
         imgObserver.observe(document.body, { childList: true, subtree: true });
         hydrateGdriveImagesInDOM(document.body);
+        renderUnifiedProfileAuthCard();
 
         if (!FIREBASE_CONFIG.apiKey || FIREBASE_CONFIG.apiKey.includes('여기에_')) {
-          updateRealtimeBadge('off');
+          setSyncModeUI('off');
           return;
         }
 
@@ -33810,20 +33948,20 @@
           fbAuth = firebase.auth();
           fbDb = firebase.firestore();
 
-          // 오프라인 캐시 활성화 (인터넷이 잠깐 끊겨도 작성 가능, 복구 시 자동 반영)
           fbDb.enablePersistence({ synchronizeTabs: true }).catch(() => {});
 
           fbAuth.onAuthStateChanged((user) => {
             currentFbUser = user || null;
             if (currentFbUser) {
+              syncStartProfileButtonStatus();
               startFirestoreRealtimeSubscription(currentFbUser);
             } else {
               if (unsubModules) { unsubModules(); unsubModules = null; }
-              updateRealtimeBadge('off');
+              setSyncModeUI('off');
             }
           });
         } catch (e) {
-          updateRealtimeBadge('error');
+          setSyncModeUI('error');
         }
       }
 
