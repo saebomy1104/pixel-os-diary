@@ -118,7 +118,7 @@
     body .font-extrabold,
     body b,
     body strong {
-      font-weight: 600 !important;
+      font-weight:600 !important;
     }
 
     .pixel-art {
@@ -35156,6 +35156,182 @@
         bootFreeNotePatch();
       }
     })();
+
+    // ==================== [위시 전용 패치] 위시리스트 & 내 구매품 카드만 1:1 정사각형 세로형 적용 ====================
+    (function applyWishAndOwnedSquareCardPatch() {
+      // 혹시 이전 전체 앱 패치 스타일이 남아있다면 제거
+      document.getElementById('global-square-photo-card-styles')?.remove();
+
+      function injectWishOnlySquareStyles() {
+        let st = document.getElementById('wish-only-square-card-styles');
+        if (!st) {
+          st = document.createElement('style');
+          st.id = 'wish-only-square-card-styles';
+          document.head.appendChild(st);
+        }
+        st.textContent = `
+          /* 위시리스트 · 내 구매품 전용 세로형 카드 그리드 (모바일 1~2열 / 태블릿 3열 / PC 4열) */
+          #wish-content .wish-portrait-card-grid {
+            display: grid !important;
+            grid-template-columns: repeat(1, minmax(0, 1fr)) !important;
+            gap: 14px !important;
+          }
+          @media (min-width: 540px) {
+            #wish-content .wish-portrait-card-grid {
+              grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+            }
+          }
+          @media (min-width: 860px) {
+            #wish-content .wish-portrait-card-grid {
+              grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+            }
+          }
+          @media (min-width: 1140px) {
+            #wish-content .wish-portrait-card-grid {
+              grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+            }
+          }
+
+          /* 세로형 카드 높이 및 하단 버튼 정렬 */
+          #wish-content .wish-portrait-photo-card {
+            display: flex !important;
+            flex-direction: column !important;
+            height: 100% !important;
+          }
+
+          /* 사진 영역 1:1 정사각형 고정 */
+          #wish-content .wish-square-media-box {
+            width: 100% !important;
+            height: auto !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            aspect-ratio: 1 / 1 !important;
+            overflow: hidden !important;
+            flex-shrink: 0 !important;
+          }
+          #wish-content .wish-square-media-box > img {
+            width: 100% !important;
+            height: 100% !important;
+            max-height: none !important;
+            object-fit: cover !important;
+            object-position: center center !important;
+            display: block !important;
+          }
+
+          #wish-content img.wish-square-img-direct {
+            width: 100% !important;
+            height: auto !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            aspect-ratio: 1 / 1 !important;
+            object-fit: cover !important;
+            object-position: center center !important;
+            display: block !important;
+            flex-shrink: 0 !important;
+          }
+        `;
+      }
+
+      function isWishItemGrid(gridEl) {
+        if (!gridEl || gridEl.children.length === 0) return false;
+        const cls = gridEl.className || '';
+        if (/\bgrid-cols-7\b/.test(cls)) return false;
+        return /\b(sm|md|lg|xl):grid-cols-(2|3|4)\b/.test(cls);
+      }
+
+      function findCardMediaSlot(card) {
+        const img = Array.from(card.querySelectorAll('img')).find((el) => {
+          const c = `${el.className || ''} ${el.parentElement?.className || ''}`;
+          return !/\bw-(3|4|5|6|7|8|9|10|12)\b/.test(c) && !/\brounded-full\b/.test(c);
+        });
+        if (img) {
+          const parent = img.parentElement;
+          return (parent && parent !== card) ? { box: parent, img } : { box: null, img };
+        }
+        // 사진 미첨부 상태의 기본 썸네일 플레이스홀더 박스 탐색
+        const placeholder = Array.from(card.children).find((el) =>
+          /\bh-(28|32|36|40|44|48|52|56|60|64)\b|\baspect-/.test(el.className || '')
+        );
+        return placeholder ? { box: placeholder, img: null } : null;
+      }
+
+      function upgradeWishAndOwnedCardsOnly() {
+        const root = document.getElementById('wish-content');
+        if (!root) return;
+
+        // 직구·배대지 / 양도·정산 / 예약·프리오더 탭일 때는 건드리지 않음
+        if (document.getElementById('dbuy-form-card') ||
+            document.getElementById('rs-form-card') ||
+            document.getElementById('po-title')) {
+          return;
+        }
+
+        const grids = Array.from(root.querySelectorAll('div')).filter(isWishItemGrid);
+
+        grids.forEach((grid) => {
+          const cards = Array.from(grid.children);
+          // 실제 위시리스트·내 구매품 상품 카드 그리드인지 확인 (결산 통계 숫자 카드 등 제외)
+          const hasProductCard = cards.some((card) => findCardMediaSlot(card) !== null);
+          if (!hasProductCard) return;
+
+          grid.classList.add('wish-portrait-card-grid');
+
+          cards.forEach((card) => {
+            card.classList.add('wish-portrait-photo-card');
+            const media = findCardMediaSlot(card);
+            if (!media) return;
+
+            let mediaElement = null;
+            if (media.box) {
+              media.box.classList.add('wish-square-media-box');
+              mediaElement = media.box;
+            } else if (media.img) {
+              media.img.classList.add('wish-square-img-direct');
+              mediaElement = media.img;
+            }
+
+            if (mediaElement) {
+              const children = Array.from(card.children);
+              const idx = children.indexOf(mediaElement);
+              if (idx !== -1 && children[idx + 1]) {
+                children[idx + 1].style.flex = '1 1 auto';
+              }
+            }
+          });
+        });
+      }
+
+      const origRenderWish = window.renderWish;
+      if (typeof origRenderWish === 'function' && !origRenderWish.__wishOnlySquareHooked) {
+        window.renderWish = function () {
+          const ret = origRenderWish.apply(this, arguments);
+          upgradeWishAndOwnedCardsOnly();
+          return ret;
+        };
+        window.renderWish.__wishOnlySquareHooked = true;
+      }
+
+      function bootWishOnlySquarePatch() {
+        injectWishOnlySquareStyles();
+        upgradeWishAndOwnedCardsOnly();
+
+        const wishEl = document.getElementById('wish-content');
+        if (wishEl && !wishEl.__wishOnlySquareObserver) {
+          new MutationObserver(() => upgradeWishAndOwnedCardsOnly()).observe(wishEl, {
+            childList: true,
+            subtree: false
+          });
+          wishEl.__wishOnlySquareObserver = true;
+        }
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bootWishOnlySquarePatch);
+      } else {
+        bootWishOnlySquarePatch();
+      }
+    })();
+
 
 
   </script>
