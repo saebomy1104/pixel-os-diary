@@ -28829,22 +28829,29 @@
       }
     })();
 
-    // ==================== [가계부 패치] 해외통화(엔화·위안·달러 등) 외화통장 & 직구 차감 관리 ====================
+    // ==================== [가계부 패치 v2] 해외통화 통장 & '한눈에' 통화별 지갑 표시 · 현금지갑 자산이동 ====================
     (function applyForeignCurrencyWalletPatch() {
       const CURRENCY_META = {
-        JPY: { code: 'JPY', name: '일본 엔화', symbol: '¥', unit: 100, defaultRate: 915, decimals: 0, badgeBg: '#FDE8E8' },
-        CNY: { code: 'CNY', name: '중국 위안', symbol: '¥', unit: 1, defaultRate: 192, decimals: 2, badgeBg: '#FEF3C7' },
-        USD: { code: 'USD', name: '미국 달러', symbol: '$', unit: 1, defaultRate: 1390, decimals: 2, badgeBg: '#DBEAFE' },
-        EUR: { code: 'EUR', name: '유럽 유로', symbol: '€', unit: 1, defaultRate: 1480, decimals: 2, badgeBg: '#E0E7FF' },
-        HKD: { code: 'HKD', name: '홍콩 달러', symbol: 'HK$', unit: 1, defaultRate: 178, decimals: 2, badgeBg: '#FCE7F3' },
-        TWD: { code: 'TWD', name: '대만 달러', symbol: 'NT$', unit: 1, defaultRate: 43, decimals: 0, badgeBg: '#DCFCE7' },
-        GBP: { code: 'GBP', name: '영국 파운드', symbol: '£', unit: 1, defaultRate: 1750, decimals: 2, badgeBg: '#EDE9FE' }
+        JPY: { code: 'JPY', flag: '🇯🇵', name: '일본 엔화', symbol: '¥', unit: 100, defaultRate: 915, decimals: 0, badgeBg: '#FDE8E8' },
+        CNY: { code: 'CNY', flag: '🇨🇳', name: '중국 위안', symbol: '¥', unit: 1, defaultRate: 192, decimals: 2, badgeBg: '#FEF3C7' },
+        USD: { code: 'USD', flag: '🇺🇸', name: '미국 달러', symbol: '$', unit: 1, defaultRate: 1390, decimals: 2, badgeBg: '#DBEAFE' },
+        EUR: { code: 'EUR', flag: '🇪🇺', name: '유럽 유로', symbol: '€', unit: 1, defaultRate: 1480, decimals: 2, badgeBg: '#E0E7FF' },
+        HKD: { code: 'HKD', flag: '🇭🇰', name: '홍콩 달러', symbol: 'HK$', unit: 1, defaultRate: 178, decimals: 2, badgeBg: '#FCE7F3' },
+        TWD: { code: 'TWD', flag: '🇹🇼', name: '대만 달러', symbol: 'NT$', unit: 1, defaultRate: 43, decimals: 0, badgeBg: '#DCFCE7' },
+        GBP: { code: 'GBP', flag: '🇬🇧', name: '영국 파운드', symbol: '£', unit: 1, defaultRate: 1750, decimals: 2, badgeBg: '#EDE9FE' },
+        THB: { code: 'THB', flag: '🇹🇭', name: '태국 바트', symbol: '฿', unit: 1, defaultRate: 40, decimals: 0, badgeBg: '#CCFBF1' },
+        VND: { code: 'VND', flag: '🇻🇳', name: '베트남 동', symbol: '₫', unit: 100, defaultRate: 5.5, decimals: 0, badgeBg: '#FFEDD5' },
+        SGD: { code: 'SGD', flag: '🇸🇬', name: '싱가포르 달러', symbol: 'S$', unit: 1, defaultRate: 1035, decimals: 2, badgeBg: '#F3E8FF' },
+        AUD: { code: 'AUD', flag: '🇦🇺', name: '호주 달러', symbol: 'A$', unit: 1, defaultRate: 905, decimals: 2, badgeBg: '#E0F2FE' },
+        CAD: { code: 'CAD', flag: '🇨🇦', name: '캐나다 달러', symbol: 'C$', unit: 1, defaultRate: 995, decimals: 2, badgeBg: '#FEE2E2' }
       };
 
       let isFxTabActive = false;
-      let selectedFxAccId = 'all';
-      let fxFormMode = 'spend'; // 'spend' (직구 결제) | 'exchange' (환전 충전)
+      let selectedFxAccId = 'all'; // 'all' | 'cur:JPY' | 'fx_...'
+      let fxFormMode = 'spend';    // 'spend' (직구 결제) | 'exchange' (환전 충전)
       let showNewAccForm = false;
+      let isInjectingFxOverview = false;
+      let quickModalMode = 'exchange';
 
       const esc = (str) => (typeof escapeHtml === 'function'
         ? escapeHtml(String(str ?? ''))
@@ -28854,8 +28861,26 @@
         return typeof formatDateKey === 'function' ? formatDateKey(new Date()) : new Date().toISOString().slice(0, 10);
       }
 
+      function getActiveBudgetYm() {
+        const lbl = document.getElementById('budget-period-label')?.textContent || '';
+        const m = lbl.match(/(\d{4})\D+(\d{1,2})/);
+        if (m) return `${m[1]}-${String(Number(m[2])).padStart(2, '0')}`;
+        const winTxt = document.getElementById('window-budget')?.textContent || '';
+        const m2 = winTxt.match(/(\d{4})년\s*(\d{1,2})월/);
+        if (m2) return `${m2[1]}-${String(Number(m2[2])).padStart(2, '0')}`;
+        return getTodayStr().slice(0, 7);
+      }
+
       function ensureFxState() {
-        if (typeof state === 'undefined' || !state) return { accounts: [], logs: [], syncLedger: false };
+        if (typeof state === 'undefined' || !state) {
+          return {
+            accounts: [],
+            logs: [],
+            syncLedger: false,
+            lastTransferSource: '',
+            overviewConfig: { enabled: true, groupBy: 'currency', hiddenCurrencies: [] }
+          };
+        }
         if (!state.fxWallet || typeof state.fxWallet !== 'object') {
           state.fxWallet = {
             accounts: [
@@ -28863,11 +28888,19 @@
               { id: 'fx_cny_1', name: '위안화 직구 통장', currency: 'CNY', balance: 0, avgRate: 192 }
             ],
             logs: [],
-            syncLedger: false
+            syncLedger: false,
+            lastTransferSource: '',
+            overviewConfig: { enabled: true, groupBy: 'currency', hiddenCurrencies: [] }
           };
         }
         if (!Array.isArray(state.fxWallet.accounts)) state.fxWallet.accounts = [];
         if (!Array.isArray(state.fxWallet.logs)) state.fxWallet.logs = [];
+        if (!state.fxWallet.overviewConfig || typeof state.fxWallet.overviewConfig !== 'object') {
+          state.fxWallet.overviewConfig = { enabled: true, groupBy: 'currency', hiddenCurrencies: [] };
+        }
+        if (typeof state.fxWallet.overviewConfig.enabled !== 'boolean') state.fxWallet.overviewConfig.enabled = true;
+        if (!state.fxWallet.overviewConfig.groupBy) state.fxWallet.overviewConfig.groupBy = 'currency';
+        if (!Array.isArray(state.fxWallet.overviewConfig.hiddenCurrencies)) state.fxWallet.overviewConfig.hiddenCurrencies = [];
         return state.fxWallet;
       }
 
@@ -28884,6 +28917,178 @@
       function fxToKrw(fxAmount, rate, code) {
         const info = getCurInfo(code);
         return Math.round(((Number(fxAmount) || 0) * (Number(rate) || 0)) / (info.unit || 1));
+      }
+
+      function getPaymentMethods() {
+        return Array.isArray(state?.budget?.paymentMethods) ? state.budget.paymentMethods : [];
+      }
+
+      function getAssetAccounts() {
+        if (Array.isArray(state?.budget?.assets)) return state.budget.assets;
+        if (Array.isArray(state?.budget?.assetAccounts)) return state.budget.assetAccounts;
+        return [];
+      }
+
+      function buildTransferSourceOptionsHTML(selectedVal = '', isExchangeMode = true) {
+        const opts = [];
+        if (isExchangeMode) {
+          opts.push(`<option value="" ${selectedVal === '' ? 'selected' : ''}>출금 연결 안 함 (외화 잔액만 충전)</option>`);
+          getPaymentMethods().filter(m => m && (m.type === 'cash' || m.type === 'voucher')).forEach(m => {
+            const typeName = m.type === 'cash' ? '현금지갑' : '선불카드';
+            const key = `pm:${m.id}`;
+            opts.push(`<option value="${esc(key)}" ${selectedVal === key ? 'selected' : ''}>[내 지갑 이동] ${esc(m.name)} (${typeName} 잔액에서 이동 · 지출 미포함)</option>`);
+          });
+          getAssetAccounts().filter(a => a && a.type !== 'loan' && a.type !== 'minus').forEach(a => {
+            const balTxt = (Number(a.balance) || 0).toLocaleString('ko-KR');
+            const key = `asset:${a.id}`;
+            opts.push(`<option value="${esc(key)}" ${selectedVal === key ? 'selected' : ''}>[자산계좌 이동] ${esc(a.name)} (잔액 ₩${balTxt}에서 이동 · 지출 미포함)</option>`);
+          });
+          opts.push(`<option value="ledger_expense" ${selectedVal === 'ledger_expense' ? 'selected' : ''}>[지출 등록] 원화 가계부 지출 내역으로 함께 등록</option>`);
+        } else {
+          opts.push(`<option value="" ${selectedVal === '' ? 'selected' : ''}>외화통장 잔액에서만 차감 (기본 · 한눈에 외화결제 반영)</option>`);
+          opts.push(`<option value="ledger_expense" ${selectedVal === 'ledger_expense' ? 'selected' : ''}>원화 가계부(수입·지출 탭) 지출 내역에도 중복 등록</option>`);
+        }
+        return opts.join('');
+      }
+
+      // 원화 가계부(state.budget.transactions)에 선택 연동
+      function pushLinkedBudgetExpense(dateVal, titleStr, krwAmount, memoStr) {
+        if (!krwAmount || krwAmount <= 0 || !Array.isArray(state?.budget?.transactions)) return '';
+        const pms = getPaymentMethods();
+        const defaultPm = pms.find(m => m.type === 'debit' || m.type === 'cash') || pms[0];
+        const cats = state.budget.expenseCategories || [];
+        const txId = 'tx_fx_' + Date.now();
+
+        state.budget.transactions.push({
+          id: txId,
+          kind: 'expense',
+          date: dateVal,
+          amount: krwAmount,
+          category: cats.find(c => /쇼핑|직구|취미|기타/.test(c)) || cats[0] || '기타',
+          title: titleStr,
+          methodId: defaultPm ? defaultPm.id : 'pm_cash',
+          memo: memoStr,
+          installments: 1,
+          firstBillMonth: dateVal.slice(0, 7)
+        });
+        return txId;
+      }
+
+      // 공통 환전 충전 / 직구 결제 처리 엔진 (자산 이동 완벽 지원)
+      function executeFxTransaction({ accId, mode, dateVal, fxAmt, buyRateInput, manualKrwInput, titleInput, transferSource }) {
+        const fx = ensureFxState();
+        const acc = fx.accounts.find(a => a.id === accId);
+        if (!acc) {
+          if (typeof showToast === 'function') showToast('먼저 외화 통장을 개설해 주세요.');
+          return false;
+        }
+        if (!fxAmt || fxAmt <= 0) {
+          if (typeof showToast === 'function') showToast('외화 금액을 입력해 주세요.');
+          return false;
+        }
+
+        const info = getCurInfo(acc.currency);
+        const dateStr = dateVal || getTodayStr();
+
+        if (mode === 'exchange') {
+          const buyRate = Number(buyRateInput) || acc.avgRate || info.defaultRate;
+          const manualKrw = Number(manualKrwInput);
+          const addKrw = manualKrw > 0 ? Math.round(manualKrw) : fxToKrw(fxAmt, buyRate, acc.currency);
+          const prevKrw = fxToKrw(acc.balance, acc.avgRate || buyRate, acc.currency);
+          const nextBal = Number((Number(acc.balance) + fxAmt).toFixed(4));
+
+          acc.avgRate = nextBal > 0
+            ? Number((((prevKrw + addKrw) / nextBal) * info.unit).toFixed(2))
+            : buyRate;
+          acc.balance = nextBal;
+
+          let sourceKey = '';
+          let sourceLabel = '';
+          let linkedTxId = '';
+
+          if (transferSource && transferSource.startsWith('pm:')) {
+            const pm = getPaymentMethods().find(m => m.id === transferSource.slice(3));
+            if (pm) {
+              pm.initialBalance = (Number(pm.initialBalance) || 0) - addKrw;
+              sourceKey = transferSource;
+              sourceLabel = pm.name;
+            }
+            fx.lastTransferSource = transferSource;
+          } else if (transferSource && transferSource.startsWith('asset:')) {
+            const asset = getAssetAccounts().find(a => a.id === transferSource.slice(6));
+            if (asset) {
+              asset.balance = Math.max(0, (Number(asset.balance) || 0) - addKrw);
+              sourceKey = transferSource;
+              sourceLabel = asset.name;
+            }
+            fx.lastTransferSource = transferSource;
+          } else if (transferSource === 'ledger_expense') {
+            const t = titleInput || `${info.name} 환전 충전`;
+            linkedTxId = pushLinkedBudgetExpense(dateStr, `[환전] ${t}`, addKrw, `${formatFx(fxAmt, acc.currency)} 충전`);
+            fx.lastTransferSource = 'ledger_expense';
+          } else {
+            fx.lastTransferSource = '';
+          }
+
+          const title = titleInput || (sourceLabel ? `${sourceLabel} → ${info.code} 환전 이동` : `${info.name} 환전 충전`);
+
+          fx.logs.unshift({
+            id: 'fxlog_' + Date.now(),
+            date: dateStr,
+            accountId: acc.id,
+            currency: acc.currency,
+            mode: 'exchange',
+            title,
+            fxAmount: fxAmt,
+            rate: buyRate,
+            krwAmount: addKrw,
+            sourceKey,
+            sourceLabel,
+            linkedTxId
+          });
+
+          if (typeof showToast === 'function') {
+            showToast(sourceLabel
+              ? `💱 ${sourceLabel}에서 ₩${addKrw.toLocaleString('ko-KR')} → ${formatFx(fxAmt, acc.currency)} 환전 이동 완료!`
+              : `💱 ${formatFx(fxAmt, acc.currency)} 환전 충전 완료!`);
+          }
+        } else {
+          if (acc.balance < fxAmt) {
+            if (!window.confirm(`통장 잔액(${formatFx(acc.balance, acc.currency)})보다 결제 금액이 큽니다. 계속 기록할까요?`)) {
+              return false;
+            }
+          }
+          const appliedRate = acc.avgRate || info.defaultRate;
+          const krwCost = fxToKrw(fxAmt, appliedRate, acc.currency);
+          acc.balance = Number((Number(acc.balance) - fxAmt).toFixed(4));
+
+          const title = titleInput || `${info.code} 해외직구 결제`;
+          const linkedTxId = transferSource === 'ledger_expense'
+            ? pushLinkedBudgetExpense(dateStr, `[직구] ${title}`, krwCost, `${formatFx(fxAmt, acc.currency)} 직구 차감`)
+            : '';
+
+          fx.logs.unshift({
+            id: 'fxlog_' + Date.now(),
+            date: dateStr,
+            accountId: acc.id,
+            currency: acc.currency,
+            mode: 'spend',
+            title,
+            fxAmount: fxAmt,
+            rate: appliedRate,
+            krwAmount: krwCost,
+            sourceKey: '',
+            sourceLabel: '',
+            linkedTxId
+          });
+
+          if (typeof showToast === 'function') {
+            showToast(`🛍️ 직구 ${formatFx(fxAmt, acc.currency)} (약 ₩${krwCost.toLocaleString('ko-KR')}) 결제 기록 완료!`);
+          }
+        }
+
+        if (typeof saveState === 'function') saveState();
+        return true;
       }
 
       // 가계부 상단 탭 바에 '외화·직구' 버튼 주입
@@ -28915,6 +29120,587 @@
         });
       }
 
+      // ================= 1. '한눈에' 탭 > 내 지갑 · 수단별 결제금액에 통화별 외화통장 카드 주입 =================
+      function findBudgetOverviewWalletSection() {
+        const budgetContent = document.getElementById('budget-content');
+        if (!budgetContent || isFxTabActive) return null;
+
+        // 방법 1: 기존 결제수단 카드('+ 이 수단으로 기록')의 부모 그리드 탐색
+        const recBtn = Array.from(budgetContent.querySelectorAll('button')).find(b =>
+          (b.textContent || '').includes('이 수단으로 기록')
+        );
+        if (recBtn) {
+          const sampleCard = recBtn.parentElement?.parentElement;
+          const gridEl = sampleCard?.parentElement;
+          if (gridEl) {
+            const sectionWrap = gridEl.parentElement;
+            return { gridEl, sampleCard, sectionWrap };
+          }
+        }
+
+        // 방법 2: '내 지갑' 또는 '수단별 결제' 제목 텍스트 기준 탐색
+        const headings = Array.from(budgetContent.querySelectorAll('h2, h3, h4, p, span'));
+        const walletHeading = headings.find(el => {
+          const t = (el.textContent || '').trim();
+          return (t.includes('내 지갑') || t.includes('수단별 결제')) && t.length < 40;
+        });
+        if (walletHeading) {
+          const sectionWrap = walletHeading.closest('.cozy-card') || walletHeading.parentElement?.parentElement;
+          if (sectionWrap) {
+            let gridEl = Array.from(sectionWrap.querySelectorAll('div')).find(d => /\bgrid\b/.test(d.className || ''));
+            if (!gridEl) {
+              gridEl = document.createElement('div');
+              gridEl.className = 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 mt-3';
+              sectionWrap.appendChild(gridEl);
+            }
+            return { gridEl, sampleCard: gridEl.firstElementChild, sectionWrap };
+          }
+        }
+
+        return null;
+      }
+
+      function injectFxOverviewHeaderBtn(sectionWrap) {
+        if (!sectionWrap || sectionWrap.querySelector('.fx-overview-cfg-btn')) return;
+        const headerRow = Array.from(sectionWrap.children).find(ch => {
+          const t = ch.textContent || '';
+          return (t.includes('내 지갑') || t.includes('수단별')) && !ch.classList.contains('grid');
+        });
+        if (!headerRow) return;
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'fx-overview-cfg-btn px-2.5 py-1 rounded-xl cozy-btn text-[11px] font-bold shrink-0 ml-auto';
+        btn.textContent = '🌏 외화 표시 설정';
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          openFxOverviewSettingsModal();
+        };
+
+        const rightBox = Array.from(headerRow.children).find(c => c.tagName === 'BUTTON' || c.querySelector('button'));
+        if (rightBox && rightBox !== headerRow) {
+          if (rightBox.tagName === 'DIV') rightBox.prepend(btn);
+          else rightBox.insertAdjacentElement('beforebegin', btn);
+        } else {
+          headerRow.appendChild(btn);
+        }
+      }
+
+      function injectFxOverviewWalletCards() {
+        if (isInjectingFxOverview || isFxTabActive) return;
+        const found = findBudgetOverviewWalletSection();
+        if (!found || !found.gridEl) return;
+
+        isInjectingFxOverview = true;
+        try {
+          const { gridEl, sampleCard, sectionWrap } = found;
+          injectFxOverviewHeaderBtn(sectionWrap);
+
+          const fx = ensureFxState();
+          const cfg = fx.overviewConfig;
+          const activeYm = getActiveBudgetYm();
+
+          // 기존 주입된 외화 지갑 카드 정리 후 최신 상태로 렌더링
+          gridEl.querySelectorAll('.fx-overview-wallet-card').forEach(el => el.remove());
+
+          if (!cfg.enabled || fx.accounts.length === 0) return;
+
+          const hiddenSet = new Set(cfg.hiddenCurrencies || []);
+          const sampleIsSubCard = sampleCard && sampleCard.classList.contains('cozy-sub-card');
+          const cardSurfaceCls = sampleIsSubCard ? 'cozy-sub-card' : 'cozy-card';
+          const innerBalanceBoxStyle = sampleIsSubCard
+            ? 'background-color: var(--paper-card); border: 1px solid var(--line-subtle);'
+            : 'background-color: var(--paper-sub, rgba(0,0,0,0.025)); border: 1px solid var(--line-subtle);';
+
+          // 통화별 그룹핑 또는 개별 통장별 카드 목록 구성
+          const cardItems = [];
+          if (cfg.groupBy === 'account') {
+            fx.accounts.forEach((acc) => {
+              if (hiddenSet.has(acc.currency)) return;
+              const info = getCurInfo(acc.currency);
+              const balFx = Number(acc.balance) || 0;
+              const rate = Number(acc.avgRate) || info.defaultRate;
+              const balKrw = fxToKrw(balFx, rate, acc.currency);
+
+              const monthLogs = fx.logs.filter(l => l.accountId === acc.id && String(l.date || '').startsWith(activeYm));
+              const spendFx = monthLogs.filter(l => l.mode === 'spend').reduce((s, l) => s + (Number(l.fxAmount) || 0), 0);
+              const spendKrw = monthLogs.filter(l => l.mode === 'spend').reduce((s, l) => s + (Number(l.krwAmount) || 0), 0);
+              const exchFx = monthLogs.filter(l => l.mode === 'exchange').reduce((s, l) => s + (Number(l.fxAmount) || 0), 0);
+
+              cardItems.push({
+                code: acc.currency,
+                info,
+                title: acc.name,
+                subtitle: `${info.name} 외화통장`,
+                balFx,
+                balKrw,
+                avgRate: rate,
+                spendFx,
+                spendKrw,
+                exchFx,
+                primaryAccId: acc.id,
+                filterKey: acc.id
+              });
+            });
+          } else {
+            // 기본: 내가 가지고 있는 통화별로 따로 묶어 1장씩 카드 생성
+            const curOrder = [];
+            const curMap = {};
+            fx.accounts.forEach((acc) => {
+              if (!acc || !acc.currency || hiddenSet.has(acc.currency)) return;
+              if (!curMap[acc.currency]) {
+                curMap[acc.currency] = [];
+                curOrder.push(acc.currency);
+              }
+              curMap[acc.currency].push(acc);
+            });
+
+            curOrder.forEach((code) => {
+              const accs = curMap[code];
+              const info = getCurInfo(code);
+              const balFx = Number(accs.reduce((s, a) => s + (Number(a.balance) || 0), 0).toFixed(4));
+              const balKrw = accs.reduce((s, a) => s + fxToKrw(a.balance, a.avgRate || info.defaultRate, code), 0);
+              const avgRate = balFx > 0
+                ? ((balKrw / balFx) * info.unit)
+                : (Number(accs[0]?.avgRate) || info.defaultRate);
+
+              const accIds = new Set(accs.map(a => a.id));
+              const monthLogs = fx.logs.filter(l =>
+                (accIds.has(l.accountId) || l.currency === code) && String(l.date || '').startsWith(activeYm)
+              );
+              const spendFx = monthLogs.filter(l => l.mode === 'spend').reduce((s, l) => s + (Number(l.fxAmount) || 0), 0);
+              const spendKrw = monthLogs.filter(l => l.mode === 'spend').reduce((s, l) => s + (Number(l.krwAmount) || 0), 0);
+              const exchFx = monthLogs.filter(l => l.mode === 'exchange').reduce((s, l) => s + (Number(l.fxAmount) || 0), 0);
+
+              const singleAcc = accs.length === 1 ? accs[0] : null;
+              cardItems.push({
+                code,
+                info,
+                title: singleAcc ? singleAcc.name : `${info.name} 통장 (${accs.length}개)`,
+                subtitle: singleAcc ? `${info.name} (${info.code})` : accs.map(a => a.name).join(' · '),
+                balFx,
+                balKrw,
+                avgRate,
+                spendFx,
+                spendKrw,
+                exchFx,
+                primaryAccId: accs[0].id,
+                filterKey: singleAcc ? singleAcc.id : `cur:${code}`
+              });
+            });
+          }
+
+          cardItems.forEach((item) => {
+            const card = document.createElement('div');
+            card.className = `fx-overview-wallet-card ${cardSurfaceCls} rounded-2xl p-4 flex flex-col justify-between gap-3 transition-all`;
+            card.innerHTML = `
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-1.5 mb-1">
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-bold text-[#2E231D]"
+                          style="background-color: ${item.info.badgeBg};">
+                      외화통장 · ${item.code}
+                    </span>
+                    <span class="text-[10px] font-bold tabular-nums" style="color: var(--ink-soft);">
+                      평균 ${item.info.unit}${item.info.symbol}=${Number(item.avgRate).toFixed(1)}원
+                    </span>
+                  </div>
+                  <h4 class="text-sm font-bold truncate">${esc(item.title)}</h4>
+                  <p class="text-[10.5px] truncate mt-0.5" style="color: var(--ink-soft);">${esc(item.subtitle)}</p>
+                </div>
+                <span class="text-base shrink-0 select-none">${item.info.flag || '🌏'}</span>
+              </div>
+
+              <div class="space-y-2">
+                <div class="flex items-baseline justify-between gap-2">
+                  <span class="text-[11px] font-bold" style="color: var(--ink-soft);">이번 달 직구 결제</span>
+                  <div class="text-right">
+                    <span class="text-sm sm:text-base font-bold tabular-nums">₩${item.spendKrw.toLocaleString('ko-KR')}</span>
+                    ${item.spendFx > 0 ? `<span class="text-[10.5px] font-bold tabular-nums ml-1" style="color: var(--ink-soft);">(${formatFx(item.spendFx, item.code)})</span>` : ''}
+                  </div>
+                </div>
+
+                <div class="p-2.5 rounded-xl flex items-center justify-between gap-2" style="${innerBalanceBoxStyle}">
+                  <div>
+                    <span class="text-[11px] font-bold block" style="color: var(--ink-mid);">남은 외화 잔액</span>
+                    ${item.exchFx > 0
+                      ? `<span class="text-[10px] tabular-nums" style="color: var(--ink-soft);">이달 환전이동 +${formatFx(item.exchFx, item.code)}</span>`
+                      : `<span class="text-[10px]" style="color: var(--ink-soft);">미사용 환전 보유금</span>`}
+                  </div>
+                  <div class="text-right">
+                    <p class="text-xs sm:text-sm font-bold tabular-nums" style="color: var(--accent);">${formatFx(item.balFx, item.code)}</p>
+                    <p class="text-[10.5px] font-bold tabular-nums" style="color: var(--ink-soft);">≈ ₩${item.balKrw.toLocaleString('ko-KR')}</p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pt-2" style="border-top: 1px solid var(--line-subtle);">
+                <div class="flex items-center justify-between gap-2 text-xs font-bold">
+                  <button type="button" onclick="openFxQuickActionModal('spend', '${esc(item.code)}', '${esc(item.primaryAccId)}')"
+                          class="hover:opacity-80 transition-opacity" style="color: var(--accent);">
+                    + 이 통화로 기록
+                  </button>
+                  <button type="button" onclick="jumpToFxWalletLogs('${esc(item.filterKey)}')"
+                          class="hover:opacity-80 transition-opacity" style="color: var(--ink-soft);">
+                    내역 보기 →
+                  </button>
+                </div>
+                <div class="pt-2 mt-1">
+                  <button type="button" onclick="openFxQuickActionModal('exchange', '${esc(item.code)}', '${esc(item.primaryAccId)}')"
+                          class="w-full py-1.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition-all hover:opacity-85"
+                          style="background-color: var(--accent-soft); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);">
+                    💱 환전 충전
+                  </button>
+                </div>
+              </div>
+            `;
+            gridEl.appendChild(card);
+          });
+        } finally {
+          isInjectingFxOverview = false;
+        }
+      }
+
+      window.jumpToFxWalletLogs = function (filterKey) {
+        selectedFxAccId = filterKey || 'all';
+        switchBudgetTab('fx');
+      };
+
+      // ================= 2. '한눈에' 탭 전용 빠른 환전 충전 · 직구 결제 모달 =================
+      function ensureFxQuickActionModalDOM() {
+        if (document.getElementById('fx-quick-action-modal')) return;
+        const modal = document.createElement('div');
+        modal.id = 'fx-quick-action-modal';
+        modal.className = 'hidden fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-4 select-text';
+        modal.onclick = (e) => { if (e.target === modal) modal.classList.add('hidden'); };
+        modal.innerHTML = `
+          <div class="os-window w-full max-w-md rounded-2xl p-5 sm:p-6 max-h-[92dvh] overflow-y-auto space-y-4" onclick="event.stopPropagation()">
+            <div class="flex items-center justify-between pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
+              <div>
+                <h3 id="fxq-modal-title" class="text-base sm:text-lg font-bold">💱 외화통장 환전 충전</h3>
+                <p id="fxq-modal-desc" class="text-[11px] mt-0.5" style="color: var(--ink-soft);"></p>
+              </div>
+              <button type="button" onclick="document.getElementById('fx-quick-action-modal').classList.add('hidden')"
+                      class="text-sm font-bold px-2 py-1 rounded-lg hover:opacity-70">✕</button>
+            </div>
+
+            <div class="flex items-center gap-1.5">
+              <button type="button" id="fxq-tab-exchange" onclick="switchFxQuickModalMode('exchange')"
+                      class="flex-1 py-1.5 rounded-xl text-xs font-bold">💱 환전 충전 (+)</button>
+              <button type="button" id="fxq-tab-spend" onclick="switchFxQuickModalMode('spend')"
+                      class="flex-1 py-1.5 rounded-xl text-xs font-bold">🛍️ 직구 결제 (-)</button>
+            </div>
+
+            <div class="space-y-3 text-xs sm:text-sm">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">대상 외화통장</label>
+                  <select id="fxq-acc-select" onchange="onFxQuickAccChange()"
+                          class="w-full px-2.5 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold"></select>
+                </div>
+                <div>
+                  <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">날짜</label>
+                  <input id="fxq-date-input" type="date"
+                         class="w-full px-3 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold" />
+                </div>
+              </div>
+
+              <div>
+                <label id="fxq-amt-label" class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">외화 금액</label>
+                <input id="fxq-amt-input" type="number" step="any" min="0" placeholder="예: 5000"
+                       oninput="onFxQuickCalcInput('amt')"
+                       onkeydown="if(event.key==='Enter') submitFxQuickModal()"
+                       class="w-full px-3 py-2 rounded-xl theme-input text-sm font-bold tabular-nums" />
+                <p id="fxq-live-preview" class="text-[11px] font-bold mt-1" style="color: var(--accent);"></p>
+              </div>
+
+              <div id="fxq-exchange-rate-box" class="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label id="fxq-rate-label" class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">적용 환율</label>
+                  <input id="fxq-rate-input" type="number" step="any" min="0"
+                         oninput="onFxQuickCalcInput('rate')"
+                         class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs sm:text-sm font-bold tabular-nums" />
+                </div>
+                <div>
+                  <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">실제 이동 원화 (원)</label>
+                  <input id="fxq-krw-input" type="number" step="1" min="0" placeholder="자동 계산"
+                         oninput="onFxQuickCalcInput('krw')"
+                         onkeydown="if(event.key==='Enter') submitFxQuickModal()"
+                         class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs sm:text-sm font-bold tabular-nums" />
+                </div>
+              </div>
+
+              <div class="cozy-sub-card p-3 rounded-xl space-y-1.5">
+                <label id="fxq-source-label" class="block text-xs font-bold" style="color: var(--ink-mid);">출금 지갑 · 계좌 연결 (자산 이동)</label>
+                <select id="fxq-source-select" class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold"></select>
+                <p id="fxq-source-hint" class="text-[10.5px]" style="color: var(--ink-soft);">
+                  현금지갑이나 계좌를 선택하면 이번 달 지출로 잡히지 않고 잔액만 외화통장으로 이동합니다.
+                </p>
+              </div>
+
+              <div>
+                <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">메모 · 품목명 (선택)</label>
+                <input id="fxq-title-input" type="text" placeholder="예: 메루카리 굿즈 / 엔화 환전"
+                       onkeydown="if(event.key==='Enter') submitFxQuickModal()"
+                       class="w-full px-3 py-1.5 rounded-xl theme-input text-xs sm:text-sm" />
+              </div>
+
+              <div class="pt-1 flex justify-end gap-2">
+                <button type="button" onclick="document.getElementById('fx-quick-action-modal').classList.add('hidden')"
+                        class="px-4 py-2 rounded-xl cozy-btn text-xs font-bold">닫기</button>
+                <button type="button" id="fxq-submit-btn" onclick="submitFxQuickModal()"
+                        class="px-5 py-2 rounded-xl cozy-btn accent-btn text-xs sm:text-sm font-bold">저장하기</button>
+              </div>
+            </div>
+          </div>
+        `;
+        document.body.appendChild(modal);
+      }
+
+      window.openFxQuickActionModal = function (mode, currencyCode, preferredAccId) {
+        ensureFxQuickActionModalDOM();
+        const fx = ensureFxState();
+        quickModalMode = mode === 'spend' ? 'spend' : 'exchange';
+
+        const accSel = document.getElementById('fxq-acc-select');
+        if (accSel) {
+          const sortedAccs = [...fx.accounts].sort((a, b) => {
+            if (a.id === preferredAccId) return -1;
+            if (b.id === preferredAccId) return 1;
+            if (a.currency === currencyCode && b.currency !== currencyCode) return -1;
+            if (b.currency === currencyCode && a.currency !== currencyCode) return 1;
+            return 0;
+          });
+          accSel.innerHTML = sortedAccs.map(a =>
+            `<option value="${esc(a.id)}">${esc(a.name)} (${a.currency} · 잔액 ${formatFx(a.balance, a.currency)})</option>`
+          ).join('');
+          if (preferredAccId && fx.accounts.some(a => a.id === preferredAccId)) {
+            accSel.value = preferredAccId;
+          }
+        }
+
+        document.getElementById('fxq-date-input').value = getTodayStr();
+        document.getElementById('fxq-amt-input').value = '';
+        document.getElementById('fxq-krw-input').value = '';
+        document.getElementById('fxq-title-input').value = '';
+
+        switchFxQuickModalMode(quickModalMode);
+        document.getElementById('fx-quick-action-modal').classList.remove('hidden');
+        setTimeout(() => document.getElementById('fxq-amt-input')?.focus(), 60);
+      };
+
+      window.switchFxQuickModalMode = function (mode) {
+        quickModalMode = mode === 'spend' ? 'spend' : 'exchange';
+        const fx = ensureFxState();
+        const isEx = quickModalMode === 'exchange';
+
+        document.getElementById('fxq-modal-title').textContent = isEx ? '💱 외화통장 환전 충전 (자산 이동)' : '🛍️ 외화통장 직구 결제 기록';
+        document.getElementById('fxq-modal-desc').textContent = isEx
+          ? '이번 달 지출에 포함되지 않고 내 지갑·계좌에서 외화통장으로 잔액을 옮깁니다.'
+          : '보유 중인 외화 잔액에서 차감하며 한눈에 탭의 이번 달 직구 결제에 반영됩니다.';
+
+        const exTab = document.getElementById('fxq-tab-exchange');
+        const spTab = document.getElementById('fxq-tab-spend');
+        if (exTab) exTab.className = `flex-1 py-1.5 rounded-xl text-xs font-bold ${isEx ? 'accent-pill' : 'cozy-btn'}`;
+        if (spTab) spTab.className = `flex-1 py-1.5 rounded-xl text-xs font-bold ${!isEx ? 'accent-pill' : 'cozy-btn'}`;
+
+        document.getElementById('fxq-amt-label').textContent = isEx ? '충전할 외화 금액' : '결제한 외화 금액';
+        document.getElementById('fxq-exchange-rate-box').classList.toggle('hidden', !isEx);
+
+        const srcSel = document.getElementById('fxq-source-select');
+        if (srcSel) {
+          srcSel.innerHTML = buildTransferSourceOptionsHTML(isEx ? (fx.lastTransferSource || '') : '', isEx);
+        }
+        document.getElementById('fxq-source-label').textContent = isEx ? '출금 지갑 · 계좌 연결 (자산 이동)' : '원화 가계부 연동 설정';
+        document.getElementById('fxq-source-hint').textContent = isEx
+          ? '현금지갑이나 계좌를 선택하면 지출 합계 왜곡 없이 해당 잔액에서만 차감되어 옮겨집니다.'
+          : '기본 설정으로 두면 외화통장 카드에만 결제액이 집계되어 원화 지출과 중복되지 않습니다.';
+
+        document.getElementById('fxq-submit-btn').textContent = isEx ? '💱 환전 충전 반영' : '✓ 직구 결제 차감';
+        onFxQuickAccChange();
+      };
+
+      window.onFxQuickAccChange = function () {
+        const fx = ensureFxState();
+        const accId = document.getElementById('fxq-acc-select')?.value;
+        const acc = fx.accounts.find(a => a.id === accId) || fx.accounts[0];
+        if (!acc) return;
+        const info = getCurInfo(acc.currency);
+        const rateInp = document.getElementById('fxq-rate-input');
+        const rateLbl = document.getElementById('fxq-rate-label');
+        if (rateInp) rateInp.value = acc.avgRate || info.defaultRate;
+        if (rateLbl) rateLbl.textContent = `환전 환율 (${info.unit}${info.symbol}당 원)`;
+        onFxQuickCalcInput('amt');
+      };
+
+      window.onFxQuickCalcInput = function (changedField) {
+        const fx = ensureFxState();
+        const accId = document.getElementById('fxq-acc-select')?.value;
+        const acc = fx.accounts.find(a => a.id === accId) || fx.accounts[0];
+        if (!acc) return;
+        const info = getCurInfo(acc.currency);
+        const amt = Number(document.getElementById('fxq-amt-input')?.value) || 0;
+        const rateInp = document.getElementById('fxq-rate-input');
+        const krwInp = document.getElementById('fxq-krw-input');
+        const preview = document.getElementById('fxq-live-preview');
+
+        if (quickModalMode === 'exchange') {
+          if (changedField === 'krw') {
+            const krw = Number(krwInp?.value) || 0;
+            if (amt > 0 && krw > 0 && rateInp) {
+              rateInp.value = Number(((krw * info.unit) / amt).toFixed(2));
+            }
+          } else {
+            const r = Number(rateInp?.value) || acc.avgRate || info.defaultRate;
+            const calcKrw = fxToKrw(amt, r, acc.currency);
+            if (krwInp && document.activeElement !== krwInp) {
+              krwInp.value = amt > 0 ? calcKrw : '';
+            }
+          }
+          const finalRate = Number(rateInp?.value) || acc.avgRate || info.defaultRate;
+          const finalKrw = Number(krwInp?.value) || fxToKrw(amt, finalRate, acc.currency);
+          if (preview) {
+            preview.textContent = amt > 0
+              ? `환전 원화: ₩${Math.round(finalKrw).toLocaleString('ko-KR')} (${info.unit}${info.symbol} = ${finalRate.toFixed(2)}원)`
+              : `현재 보유: ${formatFx(acc.balance, acc.currency)} (평균 ${info.unit}${info.symbol} = ${Number(acc.avgRate || info.defaultRate).toFixed(1)}원)`;
+          }
+        } else {
+          const avgR = Number(acc.avgRate) || info.defaultRate;
+          const feelKrw = fxToKrw(amt, avgR, acc.currency);
+          if (preview) {
+            preview.textContent = amt > 0
+              ? `내 평균환율 체감 원화: 약 ₩${feelKrw.toLocaleString('ko-KR')} (결제 후 잔액 ${formatFx(Math.max(0, acc.balance - amt), acc.currency)})`
+              : `현재 보유: ${formatFx(acc.balance, acc.currency)} (≈ ₩${fxToKrw(acc.balance, avgR, acc.currency).toLocaleString('ko-KR')})`;
+          }
+        }
+      };
+
+      window.submitFxQuickModal = function () {
+        const accId = document.getElementById('fxq-acc-select')?.value;
+        const dateVal = document.getElementById('fxq-date-input')?.value || getTodayStr();
+        const fxAmt = Number(document.getElementById('fxq-amt-input')?.value) || 0;
+        const buyRateInput = document.getElementById('fxq-rate-input')?.value;
+        const manualKrwInput = document.getElementById('fxq-krw-input')?.value;
+        const titleInput = (document.getElementById('fxq-title-input')?.value || '').trim();
+        const transferSource = document.getElementById('fxq-source-select')?.value || '';
+
+        const ok = executeFxTransaction({
+          accId,
+          mode: quickModalMode,
+          dateVal,
+          fxAmt,
+          buyRateInput,
+          manualKrwInput,
+          titleInput,
+          transferSource
+        });
+
+        if (ok) {
+          document.getElementById('fx-quick-action-modal')?.classList.add('hidden');
+          if (typeof renderBudget === 'function') renderBudget();
+        }
+      };
+
+      // ================= 3. '한눈에' 통화별 표시 설정 모달 =================
+      window.openFxOverviewSettingsModal = function () {
+        let modal = document.getElementById('fx-overview-settings-modal');
+        if (!modal) {
+          modal = document.createElement('div');
+          modal.id = 'fx-overview-settings-modal';
+          modal.className = 'hidden fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-4 select-text';
+          modal.onclick = (e) => { if (e.target === modal) modal.classList.add('hidden'); };
+          document.body.appendChild(modal);
+        }
+        renderFxOverviewSettingsModalContent();
+        modal.classList.remove('hidden');
+      };
+
+      window.updateFxOverviewCfg = function (key, val) {
+        const cfg = ensureFxState().overviewConfig;
+        if (key === 'toggleCur') {
+          const list = cfg.hiddenCurrencies || [];
+          const idx = list.indexOf(val);
+          if (idx === -1) list.push(val);
+          else list.splice(idx, 1);
+          cfg.hiddenCurrencies = list;
+        } else {
+          cfg[key] = val;
+        }
+        if (typeof saveState === 'function') saveState();
+        renderFxOverviewSettingsModalContent();
+        if (typeof renderBudget === 'function') renderBudget();
+      };
+
+      function renderFxOverviewSettingsModalContent() {
+        const modal = document.getElementById('fx-overview-settings-modal');
+        if (!modal) return;
+        const fx = ensureFxState();
+        const cfg = fx.overviewConfig;
+        const heldCurrencies = Array.from(new Set(fx.accounts.map(a => a.currency)));
+        const hiddenSet = new Set(cfg.hiddenCurrencies || []);
+
+        modal.innerHTML = `
+          <div class="os-window w-full max-w-sm rounded-2xl p-5 space-y-4" onclick="event.stopPropagation()">
+            <div class="flex items-center justify-between pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
+              <h3 class="text-sm sm:text-base font-bold">🌏 한눈에 외화통장 표시 설정</h3>
+              <button type="button" onclick="document.getElementById('fx-overview-settings-modal').classList.add('hidden')"
+                      class="text-xs font-bold px-2 py-1">✕</button>
+            </div>
+
+            <div class="space-y-3.5 text-xs">
+              <label class="flex items-center justify-between gap-2 cursor-pointer">
+                <span class="font-bold">한눈에(내 지갑)에 외화통장 카드 표시</span>
+                <input type="checkbox" ${cfg.enabled ? 'checked' : ''}
+                       onchange="updateFxOverviewCfg('enabled', this.checked)"
+                       class="w-4 h-4 cursor-pointer" style="accent-color: var(--accent);" />
+              </label>
+
+              ${cfg.enabled ? `
+                <div class="space-y-1.5 pt-2" style="border-top: 1px solid var(--line-subtle);">
+                  <p class="font-bold" style="color: var(--ink-mid);">카드 분리 방식</p>
+                  <div class="grid grid-cols-2 gap-1.5">
+                    <button type="button" onclick="updateFxOverviewCfg('groupBy', 'currency')"
+                            class="py-2 px-2.5 rounded-xl font-bold ${cfg.groupBy === 'currency' ? 'accent-pill' : 'cozy-btn'}">
+                      통화별로 따로 표시
+                    </button>
+                    <button type="button" onclick="updateFxOverviewCfg('groupBy', 'account')"
+                            class="py-2 px-2.5 rounded-xl font-bold ${cfg.groupBy === 'account' ? 'accent-pill' : 'cozy-btn'}">
+                      통장별로 각각 표시
+                    </button>
+                  </div>
+                </div>
+
+                <div class="space-y-1.5 pt-2" style="border-top: 1px solid var(--line-subtle);">
+                  <p class="font-bold" style="color: var(--ink-mid);">보유 통화별 표시 ON / OFF</p>
+                  ${heldCurrencies.length > 0 ? heldCurrencies.map(code => {
+                    const info = getCurInfo(code);
+                    const isShown = !hiddenSet.has(code);
+                    return `
+                      <label class="p-2.5 rounded-xl cozy-sub-card flex items-center justify-between gap-2 cursor-pointer">
+                        <span class="font-bold">${info.flag || '🌏'} ${info.code} · ${esc(info.name)}</span>
+                        <input type="checkbox" ${isShown ? 'checked' : ''}
+                               onchange="updateFxOverviewCfg('toggleCur', '${code}')"
+                               class="w-4 h-4 cursor-pointer" style="accent-color: var(--accent);" />
+                      </label>
+                    `;
+                  }).join('') : `<p style="color: var(--ink-soft);">개설된 외화통장이 없습니다.</p>`}
+                </div>
+              ` : ''}
+
+              <div class="pt-1 flex items-center justify-between gap-2">
+                <button type="button" onclick="document.getElementById('fx-overview-settings-modal').classList.add('hidden'); showNewAccForm = true; switchBudgetTab('fx');"
+                        class="px-3 py-2 rounded-xl cozy-btn font-bold">
+                  + 새 통화 통장 개설
+                </button>
+                <button type="button" onclick="document.getElementById('fx-overview-settings-modal').classList.add('hidden')"
+                        class="px-4 py-2 rounded-xl cozy-btn accent-btn font-bold">완료</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      // ================= 4. '외화·직구' 전용 탭 화면 액션 & 렌더링 =================
       window.selectFxAccFilter = function (accId) {
         selectedFxAccId = accId || 'all';
         renderBudgetFxView();
@@ -28948,12 +29734,13 @@
 
         const acc = { id: 'fx_' + Date.now(), name, currency: code, balance, avgRate };
         fx.accounts.push(acc);
+        fx.overviewConfig.hiddenCurrencies = (fx.overviewConfig.hiddenCurrencies || []).filter(c => c !== code);
         selectedFxAccId = acc.id;
         showNewAccForm = false;
 
         if (typeof saveState === 'function') saveState();
         renderBudgetFxView();
-        if (typeof showToast === 'function') showToast(`'${name}' 통장이 추가되었습니다!`);
+        if (typeof showToast === 'function') showToast(`'${name}' 통장이 추가되었습니다! (한눈에 탭에도 자동 표시됩니다)`);
       };
 
       window.removeFxAccount = function (accId) {
@@ -28971,7 +29758,6 @@
         if (typeof showToast === 'function') showToast('외화 통장이 삭제되었습니다.');
       };
 
-      // 외화 금액 또는 환율 입력 시 원화 환산액 실시간 계산
       window.onFxAmountOrRateInput = function () {
         const fx = ensureFxState();
         const accId = document.getElementById('fx-tx-acc')?.value;
@@ -28996,7 +29782,6 @@
         }
       };
 
-      // 환전 시 실제 출금된 원화 금액을 직접 적으면 환율 자동 역산
       window.onFxDirectKrwInput = function () {
         const fx = ensureFxState();
         const accId = document.getElementById('fx-tx-acc')?.value;
@@ -29026,108 +29811,26 @@
         window.onFxAmountOrRateInput();
       };
 
-      // 원화 가계부(state.budget.transactions)에 선택 연동
-      function pushLinkedBudgetExpense(dateVal, titleStr, krwAmount, memoStr) {
-        if (!krwAmount || krwAmount <= 0 || !Array.isArray(state?.budget?.transactions)) return '';
-        const pms = state.budget.paymentMethods || [];
-        const defaultPm = pms.find(m => m.type === 'debit' || m.type === 'cash') || pms[0];
-        const cats = state.budget.expenseCategories || [];
-        const txId = 'tx_fx_' + Date.now();
-
-        state.budget.transactions.push({
-          id: txId,
-          kind: 'expense',
-          date: dateVal,
-          amount: krwAmount,
-          category: cats.find(c => /쇼핑|직구|취미|기타/.test(c)) || cats[0] || '기타',
-          title: titleStr,
-          methodId: defaultPm ? defaultPm.id : 'pm_cash',
-          memo: memoStr,
-          installments: 1,
-          firstBillMonth: dateVal.slice(0, 7)
-        });
-        return txId;
-      }
-
       window.submitFxRecord = function () {
-        const fx = ensureFxState();
         const accId = document.getElementById('fx-tx-acc')?.value;
-        const acc = fx.accounts.find(a => a.id === accId);
-        if (!acc) return showToast('먼저 외화 통장을 개설해 주세요.');
-
-        const info = getCurInfo(acc.currency);
         const dateVal = document.getElementById('fx-tx-date')?.value || getTodayStr();
         const fxAmt = Number(document.getElementById('fx-tx-amt')?.value) || 0;
+        const buyRateInput = document.getElementById('fx-tx-rate')?.value;
+        const manualKrwInput = document.getElementById('fx-tx-krw')?.value;
         const titleInput = (document.getElementById('fx-tx-title')?.value || '').trim();
-        const syncLedger = Boolean(document.getElementById('fx-tx-sync')?.checked);
-        fx.syncLedger = syncLedger;
+        const transferSource = document.getElementById('fx-tx-source')?.value || '';
 
-        if (fxAmt <= 0) return showToast('외화 금액을 입력해 주세요.');
-
-        if (fxFormMode === 'exchange') {
-          const buyRate = Number(document.getElementById('fx-tx-rate')?.value) || acc.avgRate || info.defaultRate;
-          const manualKrw = Number(document.getElementById('fx-tx-krw')?.value);
-          const addKrw = manualKrw > 0 ? Math.round(manualKrw) : fxToKrw(fxAmt, buyRate, acc.currency);
-          const prevKrw = fxToKrw(acc.balance, acc.avgRate || buyRate, acc.currency);
-          const nextBal = Number((Number(acc.balance) + fxAmt).toFixed(4));
-
-          acc.avgRate = nextBal > 0
-            ? Number((((prevKrw + addKrw) / nextBal) * info.unit).toFixed(2))
-            : buyRate;
-          acc.balance = nextBal;
-
-          const title = titleInput || `${info.name} 환전 충전`;
-          const linkedTxId = syncLedger
-            ? pushLinkedBudgetExpense(dateVal, `[환전] ${title}`, addKrw, `${formatFx(fxAmt, acc.currency)} 충전`)
-            : '';
-
-          fx.logs.unshift({
-            id: 'fxlog_' + Date.now(),
-            date: dateVal,
-            accountId: acc.id,
-            currency: acc.currency,
-            mode: 'exchange',
-            title,
-            fxAmount: fxAmt,
-            rate: buyRate,
-            krwAmount: addKrw,
-            linkedTxId
-          });
-
-          if (typeof showToast === 'function') showToast(`${formatFx(fxAmt, acc.currency)} 환전 충전 완료!`);
-        } else {
-          if (acc.balance < fxAmt) {
-            if (!window.confirm(`통장 잔액(${formatFx(acc.balance, acc.currency)})보다 결제 금액이 큽니다. 계속 기록할까요?`)) return;
-          }
-          const appliedRate = acc.avgRate || info.defaultRate;
-          const krwCost = fxToKrw(fxAmt, appliedRate, acc.currency);
-          acc.balance = Number((Number(acc.balance) - fxAmt).toFixed(4));
-
-          const title = titleInput || `${info.code} 해외직구 결제`;
-          const linkedTxId = syncLedger
-            ? pushLinkedBudgetExpense(dateVal, `[직구] ${title}`, krwCost, `${formatFx(fxAmt, acc.currency)} 직구 차감`)
-            : '';
-
-          fx.logs.unshift({
-            id: 'fxlog_' + Date.now(),
-            date: dateVal,
-            accountId: acc.id,
-            currency: acc.currency,
-            mode: 'spend',
-            title,
-            fxAmount: fxAmt,
-            rate: appliedRate,
-            krwAmount: krwCost,
-            linkedTxId
-          });
-
-          if (typeof showToast === 'function') {
-            showToast(`직구 ${formatFx(fxAmt, acc.currency)} (약 ${krwCost.toLocaleString('ko-KR')}원) 차감 완료!`);
-          }
-        }
-
-        if (typeof saveState === 'function') saveState();
-        renderBudgetFxView();
+        const ok = executeFxTransaction({
+          accId,
+          mode: fxFormMode,
+          dateVal,
+          fxAmt,
+          buyRateInput,
+          manualKrwInput,
+          titleInput,
+          transferSource
+        });
+        if (ok) renderBudgetFxView();
       };
 
       window.deleteFxLog = function (logId) {
@@ -29144,6 +29847,19 @@
             acc.balance = Math.max(0, Number((Number(acc.balance) - Number(log.fxAmount)).toFixed(4)));
           }
         }
+
+        // 환전 시 출금 연결했던 현금지갑·선불카드·자산계좌 잔액도 함께 복구
+        const krwAmt = Number(log.krwAmount) || 0;
+        if (log.sourceKey && krwAmt > 0) {
+          if (log.sourceKey.startsWith('pm:')) {
+            const pm = getPaymentMethods().find(m => m.id === log.sourceKey.slice(3));
+            if (pm) pm.initialBalance = (Number(pm.initialBalance) || 0) + krwAmt;
+          } else if (log.sourceKey.startsWith('asset:')) {
+            const asset = getAssetAccounts().find(a => a.id === log.sourceKey.slice(6));
+            if (asset) asset.balance = (Number(asset.balance) || 0) + krwAmt;
+          }
+        }
+
         if (log.linkedTxId && Array.isArray(state?.budget?.transactions)) {
           state.budget.transactions = state.budget.transactions.filter(t => t.id !== log.linkedTxId);
         }
@@ -29151,7 +29867,7 @@
         fx.logs.splice(idx, 1);
         if (typeof saveState === 'function') saveState();
         renderBudgetFxView();
-        if (typeof showToast === 'function') showToast('내역이 삭제되고 외화 잔액이 복구되었습니다.');
+        if (typeof showToast === 'function') showToast('내역이 삭제되고 외화 및 연결 계좌 잔액이 복구되었습니다.');
       };
 
       function renderBudgetFxView() {
@@ -29162,33 +29878,36 @@
 
         const fx = ensureFxState();
         const todayStr = getTodayStr();
+        const activeYm = getActiveBudgetYm();
         const totalKrw = fx.accounts.reduce((sum, a) => sum + fxToKrw(a.balance, a.avgRate, a.currency), 0);
 
-        // 상단 선택 월 기준 이번 달 직구 합계 계산
-        const periodTxt = document.getElementById('budget-period-label')?.textContent || '';
-        const ymMatch = periodTxt.match(/(\d{4})년\s*(\d{1,2})월/);
-        const activeYm = ymMatch ? `${ymMatch[1]}-${String(ymMatch[2]).padStart(2, '0')}` : todayStr.slice(0, 7);
         const monthSpendKrw = fx.logs
           .filter(l => l.mode === 'spend' && String(l.date || '').startsWith(activeYm))
           .reduce((s, l) => s + (Number(l.krwAmount) || 0), 0);
 
-        const activeAcc = fx.accounts.find(a => a.id === selectedFxAccId) || fx.accounts[0] || null;
+        const filterCurCode = selectedFxAccId.startsWith('cur:') ? selectedFxAccId.slice(4) : '';
+        const activeAcc = fx.accounts.find(a => a.id === selectedFxAccId) ||
+                          (filterCurCode ? fx.accounts.find(a => a.currency === filterCurCode) : null) ||
+                          fx.accounts[0] || null;
         const curInfo = activeAcc ? getCurInfo(activeAcc.currency) : getCurInfo('JPY');
+
         const visibleLogs = selectedFxAccId === 'all'
           ? fx.logs
-          : fx.logs.filter(l => l.accountId === selectedFxAccId);
+          : (filterCurCode
+            ? fx.logs.filter(l => l.currency === filterCurCode)
+            : fx.logs.filter(l => l.accountId === selectedFxAccId));
 
         const accCardsHTML = fx.accounts.map(acc => {
           const info = getCurInfo(acc.currency);
           const krwVal = fxToKrw(acc.balance, acc.avgRate, acc.currency);
-          const selected = selectedFxAccId === acc.id;
+          const selected = selectedFxAccId === acc.id || filterCurCode === acc.currency;
           return `
-            <div onclick="selectFxAccFilter('${selected ? 'all' : acc.id}')"
+            <div onclick="selectFxAccFilter('${selectedFxAccId === acc.id ? 'all' : acc.id}')"
                  class="cozy-card rounded-2xl p-4 cursor-pointer transition-all flex flex-col justify-between gap-2.5 ${selected ? 'ring-2 ring-[var(--accent)]' : ''}">
               <div class="flex items-start justify-between gap-2">
                 <div class="min-w-0">
                   <span class="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold text-[#2E231D] mb-1"
-                        style="background-color: ${info.badgeBg};">${info.code} · ${info.name}</span>
+                        style="background-color: ${info.badgeBg};">${info.flag || ''} ${info.code} · ${info.name}</span>
                   <h4 class="text-sm font-bold truncate">${esc(acc.name)}</h4>
                 </div>
                 <button type="button" onclick="event.stopPropagation(); removeFxAccount('${acc.id}')"
@@ -29197,7 +29916,7 @@
               <div>
                 <p class="text-lg sm:text-xl font-bold tabular-nums">${formatFx(acc.balance, acc.currency)}</p>
                 <div class="flex flex-wrap items-center justify-between gap-1 text-[11px] mt-0.5" style="color: var(--ink-soft);">
-                  <span>≈ ${krwVal.toLocaleString('ko-KR')}원</span>
+                  <span class="tabular-nums">≈ ${krwVal.toLocaleString('ko-KR')}원</span>
                   <span class="tabular-nums">평균 ${info.unit}${info.symbol}=${Number(acc.avgRate || info.defaultRate).toFixed(1)}원</span>
                 </div>
               </div>
@@ -29215,7 +29934,7 @@
               <div>
                 <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">통화 선택</label>
                 <select id="fx-new-cur" onchange="onFxNewCurChange(this.value)" class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold">
-                  ${Object.values(CURRENCY_META).map(c => `<option value="${c.code}">${c.code} (${c.name})</option>`).join('')}
+                  ${Object.values(CURRENCY_META).map(c => `<option value="${c.code}">${c.flag} ${c.code} (${c.name})</option>`).join('')}
                 </select>
               </div>
               <div class="col-span-1 sm:col-span-2">
@@ -29255,7 +29974,8 @@
                         </span>
                         <span class="text-[11px] font-bold tabular-nums" style="color: var(--ink-soft);">${esc(item.date)}</span>
                         ${acc ? `<span class="text-[10px] px-1.5 py-0.5 rounded cozy-card font-bold">${esc(acc.name)}</span>` : ''}
-                        ${item.linkedTxId ? `<span class="text-[10px] opacity-70">· 가계부 연동됨</span>` : ''}
+                        ${item.sourceLabel ? `<span class="text-[10px] px-1.5 py-0.5 rounded cozy-card font-bold">💸 ${esc(item.sourceLabel)} 이동</span>` : ''}
+                        ${item.linkedTxId ? `<span class="text-[10px] opacity-70">· 지출 연동됨</span>` : ''}
                       </div>
                       <p class="font-bold mt-1 truncate">${esc(item.title)}</p>
                     </div>
@@ -29275,22 +29995,29 @@
             </div>`
           : `<p class="text-xs py-6 text-center" style="color: var(--ink-soft);">아직 기록된 환전·직구 내역이 없습니다.</p>`;
 
+        const isExMode = fxFormMode === 'exchange';
+
         container.innerHTML = `
           <div class="max-w-[1280px] mx-auto space-y-5">
             <!-- 상단 외화 요약 카드 -->
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div class="cozy-card rounded-2xl p-4 flex items-center justify-between gap-2">
+              <div class="cozy-card rounded-2xl p-4 flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <p class="text-xs font-bold" style="color: var(--ink-soft);">🌏 보유 외화 총 평가금액 (내 평균환율 기준)</p>
+                  <p class="text-xs font-bold" style="color: var(--ink-soft);">🌏 미사용 보유 외화 총액 (내 평균환율 기준)</p>
                   <p class="text-xl sm:text-2xl font-bold tabular-nums mt-0.5">${totalKrw.toLocaleString('ko-KR')}원</p>
                 </div>
-                <button type="button" onclick="toggleFxNewAccForm()" class="px-3 py-1.5 rounded-xl cozy-btn accent-btn text-xs font-bold shrink-0">
-                  + 외화통장 추가
-                </button>
+                <div class="flex items-center gap-1.5">
+                  <button type="button" onclick="openFxOverviewSettingsModal()" class="px-2.5 py-1.5 rounded-xl cozy-btn text-xs font-bold">
+                    한눈에 표시 설정
+                  </button>
+                  <button type="button" onclick="toggleFxNewAccForm()" class="px-3 py-1.5 rounded-xl cozy-btn accent-btn text-xs font-bold shrink-0">
+                    + 외화통장 추가
+                  </button>
+                </div>
               </div>
               <div class="cozy-card rounded-2xl p-4 flex items-center justify-between gap-2">
                 <div>
-                  <p class="text-xs font-bold" style="color: var(--ink-soft);">🛍️ ${activeYm.replace('-', '년 ')}월 외화 직구 지출 합계</p>
+                  <p class="text-xs font-bold" style="color: var(--ink-soft);">🛍️ ${activeYm.replace('-', '년 ')}월 외화 직구 실제 결제액</p>
                   <p class="text-xl sm:text-2xl font-bold tabular-nums mt-0.5 text-rose-600">${monthSpendKrw.toLocaleString('ko-KR')}원</p>
                 </div>
                 <button type="button" onclick="selectFxAccFilter('all')"
@@ -29312,12 +30039,12 @@
               <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
                 <div class="flex items-center gap-1.5">
                   <button type="button" onclick="setFxFormMode('spend')"
-                          class="px-3 py-1.5 rounded-xl text-xs font-bold ${fxFormMode === 'spend' ? 'accent-pill' : 'cozy-btn'}">
+                          class="px-3 py-1.5 rounded-xl text-xs font-bold ${!isExMode ? 'accent-pill' : 'cozy-btn'}">
                     🛍️ 환전한 돈으로 직구 결제 (-)
                   </button>
                   <button type="button" onclick="setFxFormMode('exchange')"
-                          class="px-3 py-1.5 rounded-xl text-xs font-bold ${fxFormMode === 'exchange' ? 'accent-pill' : 'cozy-btn'}">
-                    💱 외화 환전 충전 (+)
+                          class="px-3 py-1.5 rounded-xl text-xs font-bold ${isExMode ? 'accent-pill' : 'cozy-btn'}">
+                    💱 외화 환전 충전 · 자산 이동 (+)
                   </button>
                 </div>
                 <span id="fx-tx-preview" class="text-[11px] font-bold" style="color: var(--accent);">
@@ -29342,7 +30069,7 @@
 
                 <div>
                   <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">
-                    ${fxFormMode === 'exchange' ? '환전 외화 금액' : '직구 결제 금액(외화)'}
+                    ${isExMode ? '환전 외화 금액' : '직구 결제 금액(외화)'}
                   </label>
                   <input id="fx-tx-amt" type="number" step="any" min="0" placeholder="예: 3500"
                          oninput="onFxAmountOrRateInput()"
@@ -29350,7 +30077,7 @@
                          class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums" />
                 </div>
 
-                ${fxFormMode === 'exchange' ? `
+                ${isExMode ? `
                   <div>
                     <label id="fx-tx-rate-label" class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">
                       환전 환율 (${curInfo.unit}${curInfo.symbol}당 원)
@@ -29360,7 +30087,7 @@
                            class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums" />
                   </div>
                   <div>
-                    <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">실제 출금 원화(직접입력 가능)</label>
+                    <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">실제 이동 원화(직접입력 가능)</label>
                     <input id="fx-tx-krw" type="number" step="1" min="0" placeholder="자동 계산"
                            oninput="onFxDirectKrwInput()"
                            onkeydown="if(event.key==='Enter') submitFxRecord()"
@@ -29377,21 +30104,24 @@
               </div>
 
               <div class="pt-1 flex flex-wrap items-center justify-between gap-2">
-                <label class="flex items-center gap-2 text-xs cursor-pointer">
-                  <input id="fx-tx-sync" type="checkbox" ${fx.syncLedger ? 'checked' : ''}
-                         class="w-4 h-4 cursor-pointer" style="accent-color: var(--accent);" />
-                  <span style="color: var(--ink-mid);">원화 가계부(수입·지출 탭)에도 원화 지출로 함께 등록하기</span>
-                </label>
+                <div class="flex items-center gap-2 flex-1 min-w-[240px] max-w-md">
+                  <span class="text-xs font-bold shrink-0" style="color: var(--ink-mid);">
+                    ${isExMode ? '💸 출금 지갑·계좌:' : '📋 가계부 연동:'}
+                  </span>
+                  <select id="fx-tx-source" class="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold">
+                    ${buildTransferSourceOptionsHTML(isExMode ? (fx.lastTransferSource || '') : '', isExMode)}
+                  </select>
+                </div>
 
                 <div class="flex items-center gap-2 ml-auto">
-                  ${fxFormMode === 'exchange' ? `
+                  ${isExMode ? `
                     <input id="fx-tx-title" type="text" placeholder="메모 (예: 토스 환전우대)"
                            onkeydown="if(event.key==='Enter') submitFxRecord()"
                            class="w-40 sm:w-48 px-2.5 py-1.5 rounded-xl theme-input text-xs" />
                   ` : ''}
                   <button type="button" onclick="submitFxRecord()"
                           class="px-4 py-2 rounded-xl cozy-btn accent-btn text-xs sm:text-sm font-bold shrink-0">
-                    ${fxFormMode === 'exchange' ? '+ 환전 충전 저장' : '✓ 직구 결제 차감'}
+                    ${isExMode ? '+ 환전 충전 저장' : '✓ 직구 결제 차감'}
                   </button>
                 </div>
               </div>
@@ -29401,7 +30131,7 @@
             <div class="cozy-card rounded-2xl p-4 sm:p-5 space-y-3">
               <div class="flex items-center justify-between pb-2" style="border-bottom: 1px solid var(--line-subtle);">
                 <h4 class="text-sm font-bold">📋 외화 환전 · 직구 결제 내역 (${visibleLogs.length}건)</h4>
-                ${selectedFxAccId !== 'all' ? `<span class="text-xs font-bold" style="color: var(--accent);">선택 통장 필터 적용 중</span>` : ''}
+                ${selectedFxAccId !== 'all' ? `<button type="button" onclick="selectFxAccFilter('all')" class="text-xs font-bold underline" style="color: var(--accent);">필터 해제 · 전체보기</button>` : ''}
               </div>
               ${logsHTML}
             </div>
@@ -29421,6 +30151,7 @@
           isFxTabActive = false;
           const ret = origSwitchBudgetTab.apply(this, arguments);
           updateFxTabVisuals();
+          injectFxOverviewWalletCards();
           return ret;
         };
         window.switchBudgetTab.__fxHooked = true;
@@ -29435,16 +30166,29 @@
             renderBudgetFxView();
           } else {
             updateFxTabVisuals();
+            injectFxOverviewWalletCards();
           }
           return ret;
         };
         window.renderBudget.__fxHooked = true;
       }
 
-      if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', injectFxTabButton);
-      } else {
+      function bootFxWalletPatchV2() {
         injectFxTabButton();
+        injectFxOverviewWalletCards();
+        const budgetEl = document.getElementById('budget-content');
+        if (budgetEl && !budgetEl.__fxOverviewObserver) {
+          new MutationObserver(() => {
+            if (!isFxTabActive && !isInjectingFxOverview) injectFxOverviewWalletCards();
+          }).observe(budgetEl, { childList: true });
+          budgetEl.__fxOverviewObserver = true;
+        }
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bootFxWalletPatchV2);
+      } else {
+        bootFxWalletPatchV2();
       }
     })();
 
