@@ -37405,6 +37405,806 @@
       }
     })();
 
+// ==================== [문화생활 패치] 위시·예약 6열 컴팩트 카드 & 수정 기능 & 폴더별 보기 ====================
+    (function applyCultureCompactWishAndFoldersPatch() {
+      const FOLDER_PRESET_COLORS = [
+        '#FCE8E2', '#FAD9E0', '#FFF2C6', '#DDF2E4', '#DCE8FA', '#EAE0F8', '#FCE8D5', '#E5E7EB'
+      ];
+      const FOLDER_EMOJIS = [
+        '📁', '🛍️', '🔐', '🎮', '🎬', '🎤', '🖼️', '📖', '⚾', '🎪', '❤️', '⭐'
+      ];
+
+      // 한 줄 카드 개수 설정 (PC 6개: lg:grid-cols-6 / 5개로 바꾸려면 숫자만 5로 변경)
+      const WISH_GRID_CLASS = 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5';
+
+      let activeFolderFilter = 'all'; // 'all' | 'unassigned' | folderId
+      let activeStatusFilter = 'all'; // 'all' | 'waiting' | 'booked' | 'done'
+      let activeCatFilter = 'all';
+      let groupByFolderInAll = true;  // 전체 탭에서 폴더별로 구역 나눠보기
+      let modalDraftCat = 'popup';
+
+      // 1) 초기 로컬스토리지 및 백업 복원 시 wishFolders 유실 방지
+      try {
+        const rawSaved = localStorage.getItem(STORAGE_KEY);
+        if (rawSaved) {
+          const parsedSaved = JSON.parse(rawSaved);
+          if (state?.culture && Array.isArray(parsedSaved?.culture?.wishFolders)) {
+            state.culture.wishFolders = parsedSaved.culture.wishFolders;
+          }
+        }
+      } catch (e) {}
+
+      const origNormalize = window.normalizeStateObject;
+      if (typeof origNormalize === 'function' && !origNormalize.__culWishFolderHooked) {
+        window.normalizeStateObject = function (parsed) {
+          const res = origNormalize.apply(this, arguments);
+          if (res && res.culture) {
+            res.culture.wishFolders = Array.isArray(parsed?.culture?.wishFolders)
+              ? parsed.culture.wishFolders
+              : [];
+          }
+          return res;
+        };
+        window.normalizeStateObject.__culWishFolderHooked = true;
+      }
+
+      const origClearAll = window.clearAllRecordsKeepThemeAndProfile;
+      if (typeof origClearAll === 'function' && !origClearAll.__culWishFolderHooked) {
+        window.clearAllRecordsKeepThemeAndProfile = function () {
+          if (state?.culture) state.culture.wishFolders = [];
+          return origClearAll.apply(this, arguments);
+        };
+        window.clearAllRecordsKeepThemeAndProfile.__culWishFolderHooked = true;
+      }
+
+      function ensureCultureWishFolders() {
+        const cul = ensureCultureState();
+        if (!Array.isArray(cul.wishFolders)) cul.wishFolders = [];
+        return cul;
+      }
+
+      function normalizeHex(val, fallback = '#FCE8E2') {
+        const s = String(val || '').trim();
+        if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toUpperCase();
+        if (/^[0-9a-fA-F]{6}$/.test(s)) return ('#' + s).toUpperCase();
+        return fallback;
+      }
+
+      function isDarkColor(hex) {
+        const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+        if (!m) return false;
+        const num = parseInt(m[1], 16);
+        const r = (num >> 16) & 255;
+        const g = (num >> 8) & 255;
+        const b = num & 255;
+        return (0.299 * r + 0.587 * g + 0.114 * b) / 255 < 0.55;
+      }
+
+      function formatShortDateRange(startStr, endStr) {
+        if (!startStr && !endStr) return '';
+        const curY = String(new Date().getFullYear());
+        const fmt = (s) => {
+          if (!s || !s.includes('-')) return '';
+          const [y, m, d] = s.split('-');
+          return y === curY ? `${m}.${d}` : `${y.slice(2)}.${m}.${d}`;
+        };
+        const a = fmt(startStr);
+        const b = fmt(endStr);
+        return (a && b && a !== b) ? `${a}~${b}` : (a || b);
+      }
+
+      // 2) 전용 스타일 & 위시 수정 모달 / 폴더 관리 모달 주입
+      function ensureCulWishModalsAndStyles() {
+        if (!document.getElementById('culwish-compact-style')) {
+          const st = document.createElement('style');
+          st.id = 'culwish-compact-style';
+          st.textContent = `
+            .culwish-clamp-1 {
+              display: -webkit-box;
+              -webkit-line-clamp: 1;
+              -webkit-box-orient: vertical;
+              overflow: hidden;
+            }
+            .culwish-clamp-2 {
+              display: -webkit-box;
+              -webkit-line-clamp: 2;
+              -webkit-box-orient: vertical;
+              overflow: hidden;
+            }
+          `;
+          document.head.appendChild(st);
+        }
+
+        if (!document.getElementById('culwish-edit-modal')) {
+          const editModal = document.createElement('div');
+          editModal.id = 'culwish-edit-modal';
+          editModal.className = 'hidden fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-4 select-text';
+          editModal.onclick = (e) => { if (e.target === editModal) closeModal('culwish-edit-modal'); };
+          editModal.innerHTML = `
+            <div class="os-window w-full max-w-md rounded-2xl p-5 sm:p-6 max-h-[92vh] overflow-y-auto space-y-4" onclick="event.stopPropagation()">
+              <div class="flex items-center justify-between pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
+                <h3 id="culwish-modal-title" class="text-base sm:text-lg font-bold">📌 위시 · 예약 등록</h3>
+                <button type="button" onclick="closeModal('culwish-edit-modal')" class="text-sm font-bold px-2 py-1 rounded-lg hover:opacity-70">✕</button>
+              </div>
+
+              <div class="space-y-3 text-xs sm:text-sm">
+                <input type="hidden" id="culwish-edit-id" value="" />
+
+                <div>
+                  <div class="flex items-center justify-between mb-1">
+                    <label class="text-xs font-bold" style="color: var(--ink-mid);">폴더 분류</label>
+                    <button type="button" onclick="openCultureWishFolderModal()" class="text-[11px] font-bold underline" style="color: var(--accent);">
+                      📁 폴더 추가·관리
+                    </button>
+                  </div>
+                  <select id="culwish-folder-select" class="w-full px-2.5 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold"></select>
+                </div>
+
+                <div>
+                  <label class="block text-xs font-bold mb-1.5" style="color: var(--ink-mid);">카테고리 선택</label>
+                  <div id="culwish-cat-buttons" class="flex flex-wrap gap-1.5"></div>
+                </div>
+
+                <div>
+                  <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">제목 · 테마 · 작품명</label>
+                  <input id="culwish-title-input" type="text" spellcheck="false"
+                         placeholder="예: 성수 팝업 방문, 방탈출 예약, 연말 콘서트"
+                         onkeydown="if(event.key==='Enter') saveCultureWishFromModal()"
+                         class="w-full px-3 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold" />
+                </div>
+
+                <div class="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">예매 · 예약 상태</label>
+                    <select id="culwish-booked-input" class="w-full px-2.5 py-2 rounded-xl theme-input text-xs font-bold">
+                      <option value="false">⏳ 예매대기</option>
+                      <option value="true">✅ 예매·예약완료</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">진행 상태</label>
+                    <select id="culwish-done-input" class="w-full px-2.5 py-2 rounded-xl theme-input text-xs font-bold">
+                      <option value="false">🗓️ 예정·대기중</option>
+                      <option value="true">🎉 방문·관람 완료</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">방문 · 오픈일 (선택)</label>
+                    <input id="culwish-date-input" type="date" class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs sm:text-sm" />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">종료일 (선택)</label>
+                    <input id="culwish-enddate-input" type="date" class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs sm:text-sm" />
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">장소 · 플랫폼 (선택)</label>
+                    <input id="culwish-place-input" type="text" spellcheck="false"
+                           placeholder="더현대, 인터파크, 스팀 등"
+                           class="w-full px-3 py-1.5 rounded-xl theme-input text-xs sm:text-sm" />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">예매 · 정보 링크 (선택)</label>
+                    <input id="culwish-link-input" type="url" spellcheck="false"
+                           placeholder="https://..."
+                           class="w-full px-3 py-1.5 rounded-xl theme-input text-xs sm:text-sm" />
+                  </div>
+                </div>
+
+                <div>
+                  <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">메모 (티켓팅 시간 · 굿즈 · 동행 등)</label>
+                  <textarea id="culwish-memo-input" rows="2" spellcheck="false"
+                            placeholder="예: 수요일 오후 8시 예매 오픈, 한정 키링 확인하기"
+                            class="w-full p-2.5 rounded-xl theme-input text-xs sm:text-sm leading-relaxed resize-y"></textarea>
+                </div>
+
+                <div class="pt-1 flex items-center justify-between gap-2">
+                  <button type="button" id="culwish-delete-btn" onclick="deleteCultureWishFromModal()"
+                          class="hidden px-3.5 py-2 rounded-xl cozy-btn text-xs font-bold text-red-500">삭제</button>
+                  <div class="flex-1 flex justify-end gap-2">
+                    <button type="button" onclick="closeModal('culwish-edit-modal')" class="px-4 py-2 rounded-xl cozy-btn text-xs font-bold">취소</button>
+                    <button type="button" onclick="saveCultureWishFromModal()" class="px-5 py-2 rounded-xl cozy-btn accent-btn text-xs sm:text-sm font-bold">저장하기</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          `;
+          document.body.appendChild(editModal);
+        }
+
+        if (!document.getElementById('culwish-folder-modal')) {
+          const folderModal = document.createElement('div');
+          folderModal.id = 'culwish-folder-modal';
+          folderModal.className = 'hidden fixed inset-0 z-[60] bg-black/40 backdrop-blur-[2px] flex items-center justify-center p-4 select-text';
+          folderModal.onclick = (e) => { if (e.target === folderModal) closeModal('culwish-folder-modal'); };
+          folderModal.innerHTML = `
+            <div class="os-window w-full max-w-md rounded-2xl p-5 sm:p-6 max-h-[90vh] overflow-y-auto space-y-4" onclick="event.stopPropagation()">
+              <div class="flex items-center justify-between pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
+                <div>
+                  <h3 class="text-base sm:text-lg font-bold">📁 위시 · 예약 폴더 관리</h3>
+                  <p class="text-[11px] mt-0.5" style="color: var(--ink-soft);">폴더를 삭제해도 안의 카드는 지워지지 않고 '미분류'로 이동합니다.</p>
+                </div>
+                <button type="button" onclick="closeModal('culwish-folder-modal')" class="text-sm font-bold px-2 py-1 rounded-lg hover:opacity-70">✕</button>
+              </div>
+
+              <div class="cozy-sub-card p-3 rounded-xl space-y-2.5">
+                <p class="text-xs font-bold" style="color: var(--ink-mid);">+ 새 폴더 추가</p>
+                <div class="flex items-center gap-1.5">
+                  <select id="culwish-new-folder-emoji" class="px-2 py-1.5 rounded-lg theme-input text-xs font-bold shrink-0">
+                    ${FOLDER_EMOJIS.map(em => `<option value="${em}">${em}</option>`).join('')}
+                  </select>
+                  <input id="culwish-new-folder-name" type="text" maxlength="24" spellcheck="false"
+                         placeholder="폴더 이름 (예: 성수 팝업, 올해 볼 공연)"
+                         onkeydown="if(event.key==='Enter') addCultureWishFolder()"
+                         class="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg theme-input text-xs sm:text-sm font-bold" />
+                  <input id="culwish-new-folder-color" type="color" value="#FCE8E2"
+                         class="w-9 h-8 rounded-lg cursor-pointer bg-white p-0.5 shrink-0" style="border: 1px solid var(--border-soft);" />
+                  <button type="button" onclick="addCultureWishFolder()"
+                          class="px-3 py-1.5 rounded-lg cozy-btn accent-btn text-xs font-bold shrink-0">추가</button>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  <span class="text-[10px] font-bold mr-0.5" style="color: var(--ink-soft);">추천색:</span>
+                  ${FOLDER_PRESET_COLORS.map(c => `
+                    <button type="button" onclick="document.getElementById('culwish-new-folder-color').value='${c}'"
+                            class="w-5 h-5 rounded-full hover:scale-110 transition-transform"
+                            style="background-color:${c}; border:1px solid rgba(0,0,0,0.12);"></button>
+                  `).join('')}
+                </div>
+              </div>
+
+              <div id="culwish-folder-list" class="space-y-2 max-h-60 overflow-y-auto pr-0.5"></div>
+
+              <div class="pt-1 flex justify-end">
+                <button type="button" onclick="closeModal('culwish-folder-modal')" class="px-5 py-2 rounded-xl cozy-btn accent-btn text-xs sm:text-sm font-bold">완료</button>
+              </div>
+            </div>
+          `;
+          document.body.appendChild(folderModal);
+        }
+      }
+
+      // 3) 개별 컴팩트 카드 HTML (클릭 시 바로 수정 모달 오픈)
+      function buildCompactWishCardHTML(w, showFolderChip) {
+        const cul = ensureCultureWishFolders();
+        const cMeta = getCultureCategoryMeta(w.category);
+        const folder = (cul.wishFolders || []).find(f => f.id === w.folderId);
+        const dday = w.targetDate ? buildStudyDdayBadge(w.targetDate) : '';
+        const dateLabel = formatShortDateRange(w.targetDate, w.endDate);
+        const hasLink = Boolean((w.link || '').trim());
+
+        let folderChipHTML = '';
+        if (showFolderChip && folder) {
+          const fBg = normalizeHex(folder.color, '#FCE8E2');
+          const fFg = isDarkColor(fBg) ? '#FFFDF9' : '#2E231D';
+          folderChipHTML = `
+            <span class="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded text-[9.5px] font-bold max-w-full truncate"
+                  style="background-color:${fBg}; color:${fFg};">
+              ${escapeHtml(folder.emoji || '📁')} ${escapeHtml(folder.name)}
+            </span>
+          `;
+        }
+
+        return `
+          <article onclick="openCultureWishEditModal('${escapeHtml(w.id)}')"
+                   class="cozy-card rounded-xl p-2.5 flex flex-col justify-between gap-1.5 min-w-0 cursor-pointer hover:shadow-sm transition-all ${w.done ? 'opacity-60' : ''}"
+                   style="border-top: 3px solid ${cMeta.color};"
+                   title="클릭하여 위시·예약 수정">
+            <div class="space-y-1 min-w-0">
+              <!-- 상단: 카테고리 & D-Day -->
+              <div class="flex items-center justify-between gap-1 min-w-0">
+                <span class="px-1.5 py-0.5 rounded-md text-[10px] font-bold text-[#2E231D] truncate"
+                      style="background-color: ${cMeta.color};">
+                  ${escapeHtml(cMeta.icon)} ${escapeHtml(cMeta.label)}
+                </span>
+                ${w.done
+                  ? `<span class="px-1.5 py-0.5 rounded-full text-[9.5px] font-bold cozy-sub-card shrink-0">완료</span>`
+                  : (dday ? `<span class="px-1.5 py-0.5 rounded-full text-[9.5px] font-bold accent-btn shrink-0 tabular-nums">${escapeHtml(dday)}</span>` : '')}
+              </div>
+
+              <!-- 제목 -->
+              <h4 class="text-xs font-bold leading-snug culwish-clamp-2 break-words pt-0.5 ${w.done ? 'line-through' : ''}">
+                ${escapeHtml(w.title)}
+              </h4>
+
+              ${folderChipHTML}
+
+              <!-- 날짜 · 장소 · 링크 -->
+              ${dateLabel ? `<p class="text-[10.5px] tabular-nums truncate" style="color: var(--ink-mid);">📅 ${escapeHtml(dateLabel)}</p>` : ''}
+
+              ${(w.place || hasLink) ? `
+                <div class="flex items-center justify-between gap-1 text-[10.5px] min-w-0" style="color: var(--ink-soft);">
+                  <span class="truncate">${w.place ? `📍 ${escapeHtml(w.place)}` : ''}</span>
+                  ${hasLink ? `
+                    <a href="${escapeHtml(ensureSafeExternalUrl(w.link))}" target="_blank" rel="noopener noreferrer"
+                       onclick="event.stopPropagation()"
+                       class="px-1 py-[0.5px] rounded cozy-sub-card text-[9.5px] font-bold shrink-0 hover:underline"
+                       style="color: var(--accent);" title="예매·상세 링크 열기">🔗링크</a>
+                  ` : ''}
+                </div>
+              ` : ''}
+
+              ${w.memo ? `<p class="text-[10px] leading-tight culwish-clamp-1" style="color: var(--ink-soft);">· ${escapeHtml(w.memo)}</p>` : ''}
+            </div>
+
+            <!-- 하단 미니 액션 바 -->
+            <div class="pt-1.5 flex items-center justify-between gap-1"
+                 onclick="event.stopPropagation()"
+                 style="border-top: 1px solid var(--line-subtle);">
+              <button type="button" onclick="toggleCultureWishBooked('${escapeHtml(w.id)}')"
+                      class="px-1.5 py-0.5 rounded-md text-[10px] font-bold shrink-0 transition-colors ${w.booked ? 'bg-emerald-100 text-emerald-800' : 'cozy-sub-card'}"
+                      title="클릭하여 예매완료 / 예매대기 전환">
+                ${w.booked ? '✓ 예매완료' : '예매대기'}
+              </button>
+
+              <div class="flex items-center gap-0.5 shrink-0">
+                <button type="button" onclick="toggleCultureWishDone('${escapeHtml(w.id)}')"
+                        class="w-5 h-5 rounded-md cozy-btn flex items-center justify-center text-[10px] font-bold ${w.done ? 'accent-btn' : ''}"
+                        title="${w.done ? '다시 대기로 전환' : '완료 체크'}">✓</button>
+                <button type="button" onclick="convertWishToCultureTicket('${escapeHtml(w.id)}')"
+                        class="w-5 h-5 rounded-md cozy-btn flex items-center justify-center text-[10px]"
+                        title="다녀옴 · 티켓 발행">🎟️</button>
+                <button type="button" onclick="openCultureWishEditModal('${escapeHtml(w.id)}')"
+                        class="w-5 h-5 rounded-md cozy-btn flex items-center justify-center text-[10px] font-bold"
+                        title="위시·예약 수정 및 삭제">✎</button>
+              </div>
+            </div>
+          </article>
+        `;
+      }
+
+      // 4) 문화생활 [위시·예약] 탭 메인 렌더링 교체
+      window.renderCultureWishlistTab = function (container) {
+        ensureCulWishModalsAndStyles();
+        const cul = ensureCultureWishFolders();
+        const folders = cul.wishFolders || [];
+        const validFolderIds = new Set(folders.map(f => f.id));
+        const enabledCats = getEnabledCultureCategories();
+
+        if (activeFolderFilter !== 'all' && activeFolderFilter !== 'unassigned' && !validFolderIds.has(activeFolderFilter)) {
+          activeFolderFilter = 'all';
+        }
+        if (activeCatFilter !== 'all' && !enabledCats.some(c => c.key === activeCatFilter)) {
+          activeCatFilter = 'all';
+        }
+
+        const allEnabledWishes = (cul.wishlist || []).filter(w => isCultureCategoryEnabled(w.category));
+
+        const baseFiltered = allEnabledWishes.filter(w => {
+          if (activeStatusFilter === 'waiting' && (w.booked || w.done)) return false;
+          if (activeStatusFilter === 'booked' && (!w.booked || w.done)) return false;
+          if (activeStatusFilter === 'done' && !w.done) return false;
+          if (activeCatFilter !== 'all' && w.category !== activeCatFilter) return false;
+          return true;
+        });
+
+        const sortWishes = (arr) => arr.slice().sort((a, b) =>
+          Number(Boolean(a.done)) - Number(Boolean(b.done)) ||
+          (a.targetDate || '9999-99-99').localeCompare(b.targetDate || '9999-99-99')
+        );
+
+        const unassignedTotal = allEnabledWishes.filter(w => !w.folderId || !validFolderIds.has(w.folderId)).length;
+
+        // 상단 폴더 탭 버튼들
+        const folderTabsHTML = [
+          `<button type="button" onclick="setCulWishFolderFilter('all')"
+                   class="px-2.5 py-1 rounded-xl text-xs font-bold transition-all shrink-0 ${activeFolderFilter === 'all' ? 'accent-pill' : 'cozy-btn'}">
+             전체 (${allEnabledWishes.length})
+           </button>`,
+          ...folders.map(f => {
+            const cnt = allEnabledWishes.filter(w => w.folderId === f.id).length;
+            const isAct = activeFolderFilter === f.id;
+            const bg = normalizeHex(f.color, '#FCE8E2');
+            const fg = isDarkColor(bg) ? '#FFFDF9' : '#2E231D';
+            const activeStyle = isAct
+              ? `background-color:${bg}; color:${fg}; border:1.5px solid var(--ink-dark);`
+              : '';
+            return `
+              <button type="button" onclick="setCulWishFolderFilter('${escapeHtml(f.id)}')"
+                      class="px-2.5 py-1 rounded-xl text-xs font-bold transition-all shrink-0 inline-flex items-center gap-1 ${isAct ? '' : 'cozy-btn'}"
+                      style="${activeStyle}">
+                <span>${escapeHtml(f.emoji || '📁')}</span>
+                <span>${escapeHtml(f.name)}</span>
+                <span class="text-[10.5px] opacity-75 tabular-nums">(${cnt})</span>
+              </button>
+            `;
+          }),
+          ...(folders.length > 0 ? [`
+            <button type="button" onclick="setCulWishFolderFilter('unassigned')"
+                    class="px-2.5 py-1 rounded-xl text-xs font-bold transition-all shrink-0 ${activeFolderFilter === 'unassigned' ? 'accent-pill' : 'cozy-btn'}">
+              📂 미분류 (${unassignedTotal})
+            </button>
+          `] : [])
+        ].join('');
+
+        const defaultNewFolderId = (activeFolderFilter !== 'all' && activeFolderFilter !== 'unassigned')
+          ? activeFolderFilter
+          : '';
+
+        // 본문 영역: (A) 전체 탭 + 폴더별 구역 나눠보기 vs (B) 단일 6열 그리드
+        let contentHTML = '';
+        if (activeFolderFilter === 'all' && folders.length > 0 && groupByFolderInAll) {
+          const sections = [
+            ...folders.map(f => ({
+              id: f.id,
+              isFolder: true,
+              emoji: f.emoji || '📁',
+              name: f.name,
+              color: normalizeHex(f.color, '#FCE8E2'),
+              items: sortWishes(baseFiltered.filter(w => w.folderId === f.id))
+            })),
+            {
+              id: 'unassigned',
+              isFolder: false,
+              emoji: '📂',
+              name: '미분류',
+              color: '',
+              items: sortWishes(baseFiltered.filter(w => !w.folderId || !validFolderIds.has(w.folderId)))
+            }
+          ].filter(sec => sec.isFolder || sec.items.length > 0);
+
+          contentHTML = `
+            <div class="space-y-4">
+              ${sections.map(sec => {
+                const badgeStyle = sec.isFolder
+                  ? `background-color:${sec.color}; color:${isDarkColor(sec.color) ? '#FFFDF9' : '#2E231D'}; border:1px solid rgba(0,0,0,0.08);`
+                  : '';
+                return `
+                  <div class="space-y-2">
+                    <div class="flex items-center justify-between gap-2 px-0.5">
+                      <div class="flex items-center gap-1.5 min-w-0">
+                        <span class="px-2.5 py-0.5 rounded-lg text-xs font-bold truncate ${sec.isFolder ? '' : 'cozy-sub-card'}"
+                              style="${badgeStyle}">
+                          ${escapeHtml(sec.emoji)} ${escapeHtml(sec.name)} (${sec.items.length})
+                        </span>
+                      </div>
+                      ${sec.isFolder ? `
+                        <button type="button" onclick="openCultureWishEditModal('', '${escapeHtml(sec.id)}')"
+                                class="text-[11px] font-bold hover:underline shrink-0" style="color: var(--accent);">
+                          + 이 폴더에 추가
+                        </button>
+                      ` : ''}
+                    </div>
+                    ${sec.items.length > 0
+                      ? `<div class="${WISH_GRID_CLASS}">${sec.items.map(w => buildCompactWishCardHTML(w, false)).join('')}</div>`
+                      : `<div class="cozy-sub-card rounded-xl py-3.5 text-center text-xs" style="color: var(--ink-soft);">이 폴더에 등록된 위시·예약이 없습니다.</div>`
+                    }
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `;
+        } else {
+          const list = sortWishes(baseFiltered.filter(w => {
+            if (activeFolderFilter === 'all') return true;
+            if (activeFolderFilter === 'unassigned') return !w.folderId || !validFolderIds.has(w.folderId);
+            return w.folderId === activeFolderFilter;
+          }));
+          const showFolderChip = activeFolderFilter === 'all' && folders.length > 0;
+
+          contentHTML = list.length > 0
+            ? `<div class="${WISH_GRID_CLASS}">${list.map(w => buildCompactWishCardHTML(w, showFolderChip)).join('')}</div>`
+            : `<div class="cozy-card rounded-2xl p-10 text-center space-y-2.5">
+                 <p class="text-sm font-bold">등록된 위시 · 예약 카드가 없습니다.</p>
+                 <p class="text-xs" style="color: var(--ink-soft);">우측 상단 [+ 위시·예약 추가] 버튼으로 가고 싶은 팝업·방탈출·공연을 담아보세요!</p>
+                 <button type="button" onclick="openCultureWishEditModal('', '${escapeHtml(defaultNewFolderId)}')"
+                         class="px-4 py-2 rounded-xl cozy-btn accent-btn text-xs font-bold">+ 첫 위시·예약 등록</button>
+               </div>`;
+        }
+
+        const pendingCnt = allEnabledWishes.filter(w => !w.done).length;
+        const doneCnt = allEnabledWishes.filter(w => w.done).length;
+
+        container.innerHTML = `
+          <div class="max-w-[1440px] mx-auto space-y-4">
+            <!-- 상단 폴더 탭 & 관리 바 -->
+            <div class="cozy-card rounded-2xl p-3.5 space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                  ${folderTabsHTML}
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                  ${activeFolderFilter === 'all' && folders.length > 0 ? `
+                    <button type="button" onclick="toggleCulWishGroupMode()"
+                            class="px-2.5 py-1.5 rounded-xl cozy-btn text-xs font-bold">
+                      ${groupByFolderInAll ? '📂 폴더별 구역 ON' : '▦ 한꺼번에 보기'}
+                    </button>
+                  ` : ''}
+                  <button type="button" onclick="openCultureWishFolderModal()"
+                          class="px-2.5 py-1.5 rounded-xl cozy-btn text-xs font-bold">
+                    📁 폴더 추가·관리
+                  </button>
+                  <button type="button" onclick="openCultureWishEditModal('', '${escapeHtml(defaultNewFolderId)}')"
+                          class="px-3 py-1.5 rounded-xl cozy-btn accent-btn text-xs font-bold">
+                    + 위시·예약 추가
+                  </button>
+                </div>
+              </div>
+
+              <!-- 상태 필터 & 카테고리 필터 -->
+              <div class="pt-2 flex flex-wrap items-center justify-between gap-2" style="border-top: 1px solid var(--line-subtle);">
+                <div class="flex flex-wrap items-center gap-1">
+                  ${[
+                    { id: 'all',     label: `전체 (${allEnabledWishes.length})` },
+                    { id: 'waiting', label: '⏳ 예매대기' },
+                    { id: 'booked',  label: '✅ 예매완료' },
+                    { id: 'done',    label: `🎉 완료 (${doneCnt})` }
+                  ].map(st => `
+                    <button type="button" onclick="setCulWishStatusFilter('${st.id}')"
+                            class="px-2.5 py-0.5 rounded-lg text-[11px] font-bold transition-all ${activeStatusFilter === st.id ? 'accent-btn' : 'cozy-sub-card'}">
+                      ${st.label}
+                    </button>
+                  `).join('')}
+                </div>
+
+                <div class="flex items-center gap-2">
+                  <span class="hidden sm:inline text-[11px] font-bold" style="color: var(--ink-soft);">대기 ${pendingCnt}건</span>
+                  <select onchange="setCulWishCatFilter(this.value)"
+                          class="px-2.5 py-1 rounded-lg theme-input text-xs font-bold">
+                    <option value="all" ${activeCatFilter === 'all' ? 'selected' : ''}>전체 카테고리</option>
+                    ${enabledCats.map(c => `<option value="${escapeHtml(c.key)}" ${activeCatFilter === c.key ? 'selected' : ''}>${escapeHtml(c.icon)} ${escapeHtml(c.label)}</option>`).join('')}
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <!-- 6열 컴팩트 카드 영역 -->
+            ${contentHTML}
+          </div>
+        `;
+      };
+
+      // 5) 필터 전환 및 모달 제어 함수들
+      window.setCulWishFolderFilter = function (fId) {
+        activeFolderFilter = fId || 'all';
+        renderCulture();
+      };
+
+      window.toggleCulWishGroupMode = function () {
+        groupByFolderInAll = !groupByFolderInAll;
+        renderCulture();
+      };
+
+      window.setCulWishStatusFilter = function (st) {
+        activeStatusFilter = st || 'all';
+        renderCulture();
+      };
+
+      window.setCulWishCatFilter = function (catKey) {
+        activeCatFilter = catKey || 'all';
+        renderCulture();
+      };
+
+      function refreshCulWishModalFolderSelect(selectedId = '') {
+        const sel = document.getElementById('culwish-folder-select');
+        if (!sel) return;
+        const folders = ensureCultureWishFolders().wishFolders || [];
+        sel.innerHTML = `
+          <option value="">📂 미분류 (폴더 선택 안 함)</option>
+          ${folders.map(f => `
+            <option value="${escapeHtml(f.id)}" ${f.id === selectedId ? 'selected' : ''}>
+              ${escapeHtml(f.emoji || '📁')} ${escapeHtml(f.name)}
+            </option>
+          `).join('')}
+        `;
+      }
+
+      function renderCulWishModalCatButtons() {
+        const box = document.getElementById('culwish-cat-buttons');
+        if (!box) return;
+        const enabledCats = getEnabledCultureCategories();
+        const curMeta = getCultureCategoryMeta(modalDraftCat);
+        const catsToShow = enabledCats.some(c => c.key === modalDraftCat)
+          ? enabledCats
+          : [curMeta, ...enabledCats];
+
+        box.innerHTML = catsToShow.map(c => {
+          const active = c.key === modalDraftCat;
+          return `
+            <button type="button" onclick="selectCulWishModalCat('${escapeHtml(c.key)}')"
+                    class="px-2.5 py-1 rounded-xl text-xs font-bold inline-flex items-center gap-1 transition-all"
+                    style="background-color: ${active ? c.color : 'var(--paper-card)'}; color: ${active ? '#2E231D' : 'var(--ink-dark)'}; border: 1px solid ${active ? 'var(--accent)' : 'var(--border-soft)'};">
+              <span>${escapeHtml(c.icon)}</span><span>${escapeHtml(c.label)}</span>
+            </button>
+          `;
+        }).join('');
+      }
+
+      window.selectCulWishModalCat = function (catKey) {
+        modalDraftCat = catKey;
+        renderCulWishModalCatButtons();
+      };
+
+      window.openCultureWishEditModal = function (editId = '', prefillFolderId = '') {
+        ensureCulWishModalsAndStyles();
+        const cul = ensureCultureWishFolders();
+        const enabledCats = getEnabledCultureCategories();
+        const existing = editId ? cul.wishlist.find(w => w.id === editId) : null;
+
+        document.getElementById('culwish-edit-id').value = existing ? existing.id : '';
+        document.getElementById('culwish-modal-title').textContent = existing ? '✏️ 위시 · 예약 수정' : '📌 새 위시 · 예약 등록';
+
+        modalDraftCat = existing ? existing.category : (enabledCats[0]?.key || 'popup');
+        renderCulWishModalCatButtons();
+        refreshCulWishModalFolderSelect(existing ? (existing.folderId || '') : prefillFolderId);
+
+        document.getElementById('culwish-title-input').value = existing ? (existing.title || '') : '';
+        document.getElementById('culwish-booked-input').value = existing?.booked ? 'true' : 'false';
+        document.getElementById('culwish-done-input').value = existing?.done ? 'true' : 'false';
+        document.getElementById('culwish-date-input').value = existing ? (existing.targetDate || '') : formatDateKey(TODAY);
+        document.getElementById('culwish-enddate-input').value = existing ? (existing.endDate || '') : '';
+        document.getElementById('culwish-place-input').value = existing ? (existing.place || '') : '';
+        document.getElementById('culwish-link-input').value = existing ? (existing.link || '') : '';
+        document.getElementById('culwish-memo-input').value = existing ? (existing.memo || '') : '';
+
+        document.getElementById('culwish-delete-btn')?.classList.toggle('hidden', !existing);
+        document.getElementById('culwish-edit-modal').classList.remove('hidden');
+        setTimeout(() => document.getElementById('culwish-title-input')?.focus(), 40);
+      };
+
+      window.saveCultureWishFromModal = function () {
+        const cul = ensureCultureWishFolders();
+        const editId = (document.getElementById('culwish-edit-id')?.value || '').trim();
+        const title = (document.getElementById('culwish-title-input')?.value || '').trim();
+        if (!title) return showToast('위시·예약 제목을 입력해 주세요.');
+
+        const payload = {
+          category: modalDraftCat || 'popup',
+          folderId: document.getElementById('culwish-folder-select')?.value || '',
+          title,
+          booked: document.getElementById('culwish-booked-input')?.value === 'true',
+          done: document.getElementById('culwish-done-input')?.value === 'true',
+          targetDate: document.getElementById('culwish-date-input')?.value || '',
+          endDate: document.getElementById('culwish-enddate-input')?.value || '',
+          place: (document.getElementById('culwish-place-input')?.value || '').trim(),
+          link: (document.getElementById('culwish-link-input')?.value || '').trim(),
+          memo: (document.getElementById('culwish-memo-input')?.value || '').trim()
+        };
+
+        if (editId) {
+          const target = cul.wishlist.find(w => w.id === editId);
+          if (target) Object.assign(target, payload);
+          showToast('위시·예약 카드가 수정되었습니다!');
+        } else {
+          cul.wishlist.unshift({ id: 'cw_' + Date.now(), ...payload });
+          showToast('새 위시·예약 카드가 등록되었습니다!');
+        }
+
+        saveState();
+        closeModal('culwish-edit-modal');
+        renderCulture();
+      };
+
+      window.deleteCultureWishFromModal = function () {
+        const editId = (document.getElementById('culwish-edit-id')?.value || '').trim();
+        if (!editId) return;
+        const cul = ensureCultureWishFolders();
+        cul.wishlist = cul.wishlist.filter(w => w.id !== editId);
+        saveState();
+        closeModal('culwish-edit-modal');
+        renderCulture();
+        showToast('위시·예약 항목이 삭제되었습니다.');
+      };
+
+      // 6) 폴더 관리(추가·수정·순서이동·삭제) 함수들
+      window.openCultureWishFolderModal = function () {
+        ensureCulWishModalsAndStyles();
+        renderCultureWishFolderList();
+        const inp = document.getElementById('culwish-new-folder-name');
+        if (inp) inp.value = '';
+        document.getElementById('culwish-folder-modal').classList.remove('hidden');
+        setTimeout(() => inp?.focus(), 40);
+      };
+
+      function renderCultureWishFolderList() {
+        const listEl = document.getElementById('culwish-folder-list');
+        if (!listEl) return;
+        const folders = ensureCultureWishFolders().wishFolders;
+
+        if (folders.length === 0) {
+          listEl.innerHTML = `<p class="text-xs text-center py-5" style="color: var(--ink-soft);">아직 만든 폴더가 없습니다. 위에서 새 폴더를 추가해 보세요!</p>`;
+          return;
+        }
+
+        listEl.innerHTML = folders.map((f, idx) => `
+          <div class="p-2 rounded-xl cozy-sub-card flex items-center gap-1.5">
+            <input type="text" maxlength="4" spellcheck="false" value="${escapeHtml(f.emoji || '📁')}"
+                   onchange="updateCultureWishFolder('${escapeHtml(f.id)}', 'emoji', this.value)"
+                   class="w-9 px-1 py-1 rounded-lg theme-input text-center text-xs font-bold shrink-0" title="아이콘 수정" />
+            <input type="text" maxlength="24" spellcheck="false" value="${escapeHtml(f.name)}"
+                   onchange="updateCultureWishFolder('${escapeHtml(f.id)}', 'name', this.value)"
+                   class="flex-1 min-w-0 px-2.5 py-1 rounded-lg theme-input text-xs font-bold" />
+            <input type="color" value="${escapeHtml(normalizeHex(f.color, '#FCE8E2'))}"
+                   onchange="updateCultureWishFolder('${escapeHtml(f.id)}', 'color', this.value)"
+                   class="w-7 h-7 rounded cursor-pointer bg-white p-0.5 shrink-0" style="border: 1px solid var(--border-soft);" />
+            <button type="button" onclick="moveCultureWishFolder('${escapeHtml(f.id)}', -1)" ${idx === 0 ? 'disabled' : ''}
+                    class="w-6 h-6 rounded cozy-btn text-[10px] font-bold shrink-0 ${idx === 0 ? 'opacity-30' : ''}">▲</button>
+            <button type="button" onclick="moveCultureWishFolder('${escapeHtml(f.id)}', 1)" ${idx === folders.length - 1 ? 'disabled' : ''}
+                    class="w-6 h-6 rounded cozy-btn text-[10px] font-bold shrink-0 ${idx === folders.length - 1 ? 'opacity-30' : ''}">▼</button>
+            <button type="button" onclick="deleteCultureWishFolder('${escapeHtml(f.id)}')"
+                    class="px-2 py-1 rounded cozy-btn text-[11px] font-bold text-red-500 shrink-0">삭제</button>
+          </div>
+        `).join('');
+      }
+
+      window.addCultureWishFolder = function () {
+        const nameInp = document.getElementById('culwish-new-folder-name');
+        const emojiInp = document.getElementById('culwish-new-folder-emoji');
+        const colorInp = document.getElementById('culwish-new-folder-color');
+        const name = (nameInp?.value || '').trim();
+        if (!name) return showToast('폴더 이름을 입력해 주세요.');
+
+        const cul = ensureCultureWishFolders();
+        const newFolder = {
+          id: 'cwf_' + Date.now(),
+          name,
+          emoji: emojiInp?.value || '📁',
+          color: normalizeHex(colorInp?.value, '#FCE8E2')
+        };
+        cul.wishFolders.push(newFolder);
+
+        if (nameInp) nameInp.value = '';
+        saveState();
+        renderCultureWishFolderList();
+        refreshCulWishModalFolderSelect(newFolder.id);
+        if (winState.culture?.open && currentCultureTab === 'wishlist') renderCulture();
+        showToast(`'${name}' 폴더가 추가되었습니다!`);
+      };
+
+      window.updateCultureWishFolder = function (folderId, field, val) {
+        const folder = ensureCultureWishFolders().wishFolders.find(f => f.id === folderId);
+        if (!folder) return;
+        const trimmed = String(val || '').trim();
+        if (field === 'name' && !trimmed) return renderCultureWishFolderList();
+        folder[field] = field === 'color' ? normalizeHex(trimmed, '#FCE8E2') : (trimmed || folder[field]);
+
+        const curSelected = document.getElementById('culwish-folder-select')?.value || '';
+        saveState();
+        renderCultureWishFolderList();
+        refreshCulWishModalFolderSelect(curSelected);
+        if (winState.culture?.open && currentCultureTab === 'wishlist') renderCulture();
+      };
+
+      window.moveCultureWishFolder = function (folderId, dir) {
+        const folders = ensureCultureWishFolders().wishFolders;
+        const idx = folders.findIndex(f => f.id === folderId);
+        const nextIdx = idx + dir;
+        if (idx === -1 || nextIdx < 0 || nextIdx >= folders.length) return;
+        [folders[idx], folders[nextIdx]] = [folders[nextIdx], folders[idx]];
+
+        const curSelected = document.getElementById('culwish-folder-select')?.value || '';
+        saveState();
+        renderCultureWishFolderList();
+        refreshCulWishModalFolderSelect(curSelected);
+        if (winState.culture?.open && currentCultureTab === 'wishlist') renderCulture();
+      };
+
+      window.deleteCultureWishFolder = function (folderId) {
+        const cul = ensureCultureWishFolders();
+        cul.wishFolders = cul.wishFolders.filter(f => f.id !== folderId);
+        (cul.wishlist || []).forEach(w => {
+          if (w.folderId === folderId) w.folderId = '';
+        });
+        if (activeFolderFilter === folderId) activeFolderFilter = 'all';
+
+        const curSelected = document.getElementById('culwish-folder-select')?.value || '';
+        saveState();
+        renderCultureWishFolderList();
+        refreshCulWishModalFolderSelect(curSelected === folderId ? '' : curSelected);
+        if (winState.culture?.open && currentCultureTab === 'wishlist') renderCulture();
+        showToast('폴더가 삭제되었습니다. (내부 카드는 미분류로 이동)');
+      };
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', ensureCulWishModalsAndStyles);
+      } else {
+        ensureCulWishModalsAndStyles();
+      }
+    })();
 
   </script>
 </body>
