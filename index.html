@@ -31206,7 +31206,7 @@
                 <div class="col-span-2">
                   <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">상품명</label>
                   <input id="dbuy-title" type="text" value="${editingItem ? esc(editingItem.title) : ''}"
-                         placeholder="예: 치이카와 마스코트 3종"
+                         placeholder="예: 마스코트 3종"
                          onkeydown="if(event.key==='Enter') addDirectBuyOrder()"
                          class="w-full px-3 py-1.5 rounded-xl theme-input text-xs font-bold" />
                 </div>
@@ -32221,7 +32221,7 @@
       else bootCustomLook();
     })();
 
-    // ==================== [신기능 패치 C] 예약구매(프리오더) · 미발매 굿즈 & 잔금 관리 보드 ====================
+    // ==================== [신기능 패치 C v2] 예약구매(프리오더) 외화 금액 입력 & 수정 지원 보드 ====================
     (function applyPreorderTrackerBoardPatch() {
       const PO_STATUSES = [
         { id: 'waiting', label: '🗓️ 발매 대기', bg: '#FEF3C7' },
@@ -32230,8 +32230,20 @@
         { id: 'arrived', label: '🎁 수령 완료', bg: '#DCFCE7' }
       ];
 
+      const PO_CURRENCIES = {
+        KRW: { code: 'KRW', symbol: '₩', name: '원화', unit: 1, defaultRate: 1, decimals: 0 },
+        JPY: { code: 'JPY', symbol: '¥', name: '엔화', unit: 100, defaultRate: 915, decimals: 0 },
+        CNY: { code: 'CNY', symbol: '¥', name: '위안', unit: 1, defaultRate: 192, decimals: 2 },
+        USD: { code: 'USD', symbol: '$', name: '달러', unit: 1, defaultRate: 1390, decimals: 2 },
+        EUR: { code: 'EUR', symbol: '€', name: '유로', unit: 1, defaultRate: 1480, decimals: 2 },
+        TWD: { code: 'TWD', symbol: 'NT$', name: '대만달러', unit: 1, defaultRate: 43, decimals: 0 },
+        HKD: { code: 'HKD', symbol: 'HK$', name: '홍콩달러', unit: 1, defaultRate: 178, decimals: 2 },
+        GBP: { code: 'GBP', symbol: '£', name: '파운드', unit: 1, defaultRate: 1750, decimals: 2 }
+      };
+
       let isPreorderTabOpen = false;
       let hideArrivedPreorders = true;
+      let editingPreorderId = '';
 
       const esc = (s) => (typeof escapeHtml === 'function'
         ? escapeHtml(String(s ?? ''))
@@ -32239,6 +32251,41 @@
 
       function getTodayStr() {
         return typeof formatDateKey === 'function' ? formatDateKey(new Date()) : new Date().toISOString().slice(0, 10);
+      }
+
+      function getCurMeta(code) {
+        return PO_CURRENCIES[code] || PO_CURRENCIES.KRW;
+      }
+
+      function roundByCur(val, code) {
+        const meta = getCurMeta(code);
+        const n = Number(val) || 0;
+        return meta.decimals === 0 ? Math.round(n) : Number(n.toFixed(meta.decimals));
+      }
+
+      function formatPoMoney(amount, code = 'KRW') {
+        const meta = getCurMeta(code);
+        const n = Number(amount) || 0;
+        const numStr = n.toLocaleString('ko-KR', {
+          minimumFractionDigits: 0,
+          maximumFractionDigits: meta.decimals
+        });
+        if (meta.code === 'KRW') return `₩${numStr}`;
+        return `${meta.code} ${meta.symbol}${numStr}`;
+      }
+
+      // 가계부 외화통장 평균환율이 있으면 우선 적용하여 원화로 환산
+      function poAmountToKrw(amount, code = 'KRW') {
+        const n = Number(amount) || 0;
+        if (!n) return 0;
+        const meta = getCurMeta(code);
+        if (meta.code === 'KRW') return Math.round(n);
+
+        const fxAcc = Array.isArray(state?.fxWallet?.accounts)
+          ? state.fxWallet.accounts.find(a => a && a.currency === meta.code && Number(a.avgRate) > 0)
+          : null;
+        const rate = fxAcc ? Number(fxAcc.avgRate) : meta.defaultRate;
+        return Math.round((n * rate) / (meta.unit || 1));
       }
 
       function calcDdayBadge(targetDateStr) {
@@ -32263,11 +32310,11 @@
         const bar = document.getElementById('wish-tabs-bar');
         if (!bar) return;
 
-        // 다른 탭(기본 탭 및 직구·양도 탭)을 누르면 프리오더 탭 활성 해제
         Array.from(bar.querySelectorAll('button')).forEach((b) => {
           if (b.dataset.preorderTab === '1' || b.__poTabHooked) return;
           b.addEventListener('click', () => {
             isPreorderTabOpen = false;
+            editingPreorderId = '';
             updatePreorderTabStyle();
           });
           b.__poTabHooked = true;
@@ -32281,7 +32328,7 @@
           btn.textContent = '🗓️ 예약·프리오더';
           btn.onclick = () => {
             isPreorderTabOpen = true;
-            // 다른 모든 탭 비활성 시각 처리
+            editingPreorderId = '';
             Array.from(bar.querySelectorAll('button')).forEach((other) => {
               const active = other === btn;
               other.style.backgroundColor = active ? 'var(--paper-card)' : 'transparent';
@@ -32308,6 +32355,59 @@
       window.onPoPayTypeChange = function (val) {
         const depWrap = document.getElementById('po-deposit-fields');
         if (depWrap) depWrap.classList.toggle('hidden', val !== 'deposit');
+        updatePoCurrencyLiveHint();
+      };
+
+      window.onPoCurrencyOrPriceInput = function () {
+        const cur = document.getElementById('po-currency')?.value || 'KRW';
+        const depLabel = document.getElementById('po-deposit-label');
+        if (depLabel) {
+          depLabel.textContent = `먼저 낸 예약금 (${cur})`;
+        }
+        updatePoCurrencyLiveHint();
+      };
+
+      function updatePoCurrencyLiveHint() {
+        const hintEl = document.getElementById('po-fx-live-hint');
+        if (!hintEl) return;
+
+        const cur = document.getElementById('po-currency')?.value || 'KRW';
+        const payType = document.getElementById('po-pay-type')?.value || 'full';
+        const total = Number(document.getElementById('po-total-price')?.value) || 0;
+        const deposit = payType === 'deposit' ? (Number(document.getElementById('po-deposit-paid')?.value) || 0) : total;
+        const remain = Math.max(0, roundByCur(total - deposit, cur));
+
+        if (total <= 0) {
+          hintEl.textContent = cur === 'KRW' ? '' : `${getCurMeta(cur).name} 금액 입력 시 원화 환산액이 자동 표시됩니다`;
+          return;
+        }
+
+        if (cur === 'KRW') {
+          hintEl.textContent = payType === 'deposit'
+            ? `남은 잔금: ₩${remain.toLocaleString('ko-KR')}`
+            : '';
+          return;
+        }
+
+        const totalKrw = poAmountToKrw(total, cur);
+        const remainKrw = poAmountToKrw(remain, cur);
+        hintEl.textContent = payType === 'deposit'
+          ? `총액 ≈ ₩${totalKrw.toLocaleString('ko-KR')} · 남은 잔금 ${formatPoMoney(remain, cur)} (≈ ₩${remainKrw.toLocaleString('ko-KR')})`
+          : `원화 환산: 약 ₩${totalKrw.toLocaleString('ko-KR')}`;
+      }
+
+      window.startEditPreorderItem = function (id) {
+        const list = ensurePreorderState();
+        if (!list.some(x => x.id === id)) return;
+        editingPreorderId = id;
+        renderPreorderBoardView();
+        document.getElementById('po-form-card')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        setTimeout(() => document.getElementById('po-title')?.focus(), 60);
+      };
+
+      window.cancelEditPreorderItem = function () {
+        editingPreorderId = '';
+        renderPreorderBoardView();
       };
 
       window.addPreorderItem = function () {
@@ -32315,16 +32415,41 @@
         const title = (document.getElementById('po-title')?.value || '').trim();
         const shop = (document.getElementById('po-shop')?.value || '').trim() || '예약구매';
         const releaseYm = document.getElementById('po-release-ym')?.value || getTodayStr().slice(0, 7);
-        const payType = document.getElementById('po-pay-type')?.value || 'full'; // 'full' | 'deposit'
-        const totalPrice = Math.round(Number(document.getElementById('po-total-price')?.value) || 0);
+        const currency = document.getElementById('po-currency')?.value || 'KRW';
+        const payType = document.getElementById('po-pay-type')?.value || 'full';
+        const totalPrice = Math.max(0, roundByCur(document.getElementById('po-total-price')?.value, currency));
         const depositPaid = payType === 'deposit'
-          ? Math.round(Number(document.getElementById('po-deposit-paid')?.value) || 0)
+          ? Math.max(0, roundByCur(document.getElementById('po-deposit-paid')?.value, currency))
           : totalPrice;
-        const balanceDue = Math.max(0, totalPrice - depositPaid);
+        const balanceDue = Math.max(0, roundByCur(totalPrice - depositPaid, currency));
         const dueDate = payType === 'deposit' ? (document.getElementById('po-due-date')?.value || '') : '';
         const memo = (document.getElementById('po-memo')?.value || '').trim();
 
         if (!title) return showToast('예약한 굿즈·상품명을 입력해 주세요!');
+
+        if (editingPreorderId) {
+          const target = list.find(x => x.id === editingPreorderId);
+          if (target) {
+            target.title = title;
+            target.shop = shop;
+            target.releaseYm = releaseYm;
+            target.currency = currency;
+            target.payType = payType;
+            target.totalPrice = totalPrice;
+            target.depositPaid = depositPaid;
+            target.balanceDue = balanceDue;
+            target.dueDate = dueDate;
+            target.memo = memo;
+            if (balanceDue > 0 && target.status === 'paid_full') target.status = 'waiting';
+            if (balanceDue === 0 && target.status === 'waiting') target.status = 'paid_full';
+          }
+          editingPreorderId = '';
+          list.sort((a, b) => String(a.releaseYm || '').localeCompare(String(b.releaseYm || '')));
+          if (typeof saveState === 'function') saveState();
+          renderPreorderBoardView();
+          if (typeof showToast === 'function') showToast('✏️ 예약구매 정보가 수정되었습니다!');
+          return;
+        }
 
         list.push({
           id: 'po_' + Date.now(),
@@ -32332,6 +32457,7 @@
           title,
           shop,
           releaseYm,
+          currency,
           payType,
           totalPrice,
           depositPaid,
@@ -32343,7 +32469,6 @@
           sentToOwned: false
         });
 
-        // 발매 예정월 빠른 순 정렬
         list.sort((a, b) => String(a.releaseYm || '').localeCompare(String(b.releaseYm || '')));
 
         if (typeof saveState === 'function') saveState();
@@ -32380,14 +32505,15 @@
         }
         if (!Array.isArray(state.hobbyTrade.orders)) state.hobbyTrade.orders = [];
 
+        const cur = item.currency || 'KRW';
         state.hobbyTrade.orders.unshift({
           id: 'db_' + Date.now(),
           date: getTodayStr(),
           title: item.title,
           shop: item.shop,
           bundle: `${item.releaseYm} 프리오더`,
-          currency: 'KRW',
-          amount: item.totalPrice,
+          currency: cur,
+          amount: Number(item.totalPrice) || 0,
           limitUsd: 150,
           tracking: item.memo || '',
           stage: 'warehouse',
@@ -32398,7 +32524,7 @@
         item.status = 'shipped';
         if (typeof saveState === 'function') saveState();
         renderPreorderBoardView();
-        if (typeof showToast === 'function') showToast('✈️ 직구·배대지 트래커로 전달되었습니다!');
+        if (typeof showToast === 'function') showToast(`✈️ 직구·배대지 트래커로 전달되었습니다! (${formatPoMoney(item.totalPrice, cur)})`);
       };
 
       window.sendPreorderToOwned = function (id) {
@@ -32407,16 +32533,20 @@
         if (!state.wish || typeof state.wish !== 'object') state.wish = { items: [] };
         if (!Array.isArray(state.wish.items)) state.wish.items = [];
 
+        const cur = item.currency || 'KRW';
+        const krwPrice = poAmountToKrw(item.totalPrice, cur);
+        const fxNote = cur !== 'KRW' ? ` · ${formatPoMoney(item.totalPrice, cur)}` : '';
+
         state.wish.items.unshift({
           id: 'wish_' + Date.now(),
           status: 'owned',
           name: item.title,
           title: item.title,
           category: '프리오더·굿즈',
-          price: item.totalPrice,
+          price: krwPrice,
           date: getTodayStr(),
           brand: item.shop,
-          memo: `[프리오더 수령] ${item.releaseYm} 발매 · ${item.memo || item.shop}`,
+          memo: `[프리오더 수령] ${item.releaseYm} 발매${fxNote} · ${item.memo || item.shop}`,
           rating: 5
         });
 
@@ -32429,6 +32559,7 @@
 
       window.deletePreorderItem = function (id) {
         state.preorderBoard = ensurePreorderState().filter(x => x.id !== id);
+        if (editingPreorderId === id) editingPreorderId = '';
         if (typeof saveState === 'function') saveState();
         renderPreorderBoardView();
       };
@@ -32444,9 +32575,27 @@
         const list = ensurePreorderState();
         const thisYm = getTodayStr().slice(0, 7);
 
+        const editingItem = editingPreorderId ? list.find(x => x.id === editingPreorderId) : null;
+        if (editingPreorderId && !editingItem) editingPreorderId = '';
+
         const activeList = list.filter(x => x.status !== 'arrived');
         const thisMonthCount = activeList.filter(x => x.releaseYm === thisYm).length;
-        const totalUnpaidBalance = activeList.reduce((sum, x) => sum + (Number(x.balanceDue) || 0), 0);
+
+        // 미납 잔금 원화 환산 합계 + 외화별 미납 요약
+        let totalUnpaidKrw = 0;
+        const unpaidByCur = {};
+        activeList.forEach((x) => {
+          const due = Number(x.balanceDue) || 0;
+          if (due <= 0) return;
+          const c = x.currency || 'KRW';
+          totalUnpaidKrw += poAmountToKrw(due, c);
+          if (c !== 'KRW') {
+            unpaidByCur[c] = roundByCur((unpaidByCur[c] || 0) + due, c);
+          }
+        });
+        const fxUnpaidSummary = Object.entries(unpaidByCur)
+          .map(([c, amt]) => formatPoMoney(amt, c))
+          .join(' · ');
 
         const visibleItems = hideArrivedPreorders ? activeList : list;
 
@@ -32455,11 +32604,16 @@
               ${visibleItems.map(item => {
                 const stIdx = PO_STATUSES.findIndex(s => s.id === item.status);
                 const stMeta = PO_STATUSES[stIdx] || PO_STATUSES[0];
+                const cur = item.currency || 'KRW';
+                const isFx = cur !== 'KRW';
+                const totalKrw = poAmountToKrw(item.totalPrice, cur);
                 const hasUnpaid = (Number(item.balanceDue) || 0) > 0;
+                const dueKrw = hasUnpaid ? poAmountToKrw(item.balanceDue, cur) : 0;
                 const ddayText = hasUnpaid && item.dueDate ? calcDdayBadge(item.dueDate) : '';
+                const isBeingEdited = editingPreorderId === item.id;
 
                 return `
-                  <div class="cozy-card rounded-2xl p-4 flex flex-col justify-between gap-3">
+                  <div class="cozy-card rounded-2xl p-4 flex flex-col justify-between gap-3 transition-all ${isBeingEdited ? 'ring-2 ring-[var(--accent)]' : ''}">
                     <div class="space-y-1.5">
                       <div class="flex flex-wrap items-center justify-between gap-1.5">
                         <div class="flex flex-wrap items-center gap-1.5">
@@ -32470,24 +32624,30 @@
                             📅 ${esc(item.releaseYm)} 발매예정
                           </span>
                         </div>
-                        <button type="button" onclick="deletePreorderItem('${item.id}')"
-                                class="text-xs opacity-50 hover:opacity-100 hover:text-rose-500 px-1 font-bold">✕</button>
+                        <div class="flex items-center gap-1">
+                          <button type="button" onclick="startEditPreorderItem('${item.id}')"
+                                  class="px-2 py-0.5 rounded-lg cozy-btn text-[10.5px] font-bold">수정</button>
+                          <button type="button" onclick="deletePreorderItem('${item.id}')"
+                                  class="text-xs opacity-50 hover:opacity-100 hover:text-rose-500 px-1 font-bold" title="삭제">✕</button>
+                        </div>
                       </div>
 
                       <h4 class="text-sm font-bold pt-0.5">${esc(item.title)}</h4>
                       <p class="text-[11px]" style="color: var(--ink-soft);">
-                        구매처: <b>${esc(item.shop)}</b> · 총액 <b class="tabular-nums">₩${Number(item.totalPrice).toLocaleString('ko-KR')}</b>
+                        구매처: <b>${esc(item.shop)}</b> · 총액 <b class="tabular-nums">${esc(formatPoMoney(item.totalPrice, cur))}</b>${isFx ? ` <span class="tabular-nums">(≈ ₩${totalKrw.toLocaleString('ko-KR')})</span>` : ''}
                         ${item.memo ? ` · ${esc(item.memo)}` : ''}
                       </p>
 
                       ${hasUnpaid ? `
                         <div class="p-2.5 rounded-xl bg-rose-50/80 border border-rose-200 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-800">
                           <div>
-                            <span class="font-bold">💳 남은 잔금: ₩${Number(item.balanceDue).toLocaleString('ko-KR')}</span>
+                            <span class="font-bold tabular-nums">
+                              💳 남은 잔금: ${esc(formatPoMoney(item.balanceDue, cur))}${isFx ? ` (≈ ₩${dueKrw.toLocaleString('ko-KR')})` : ''}
+                            </span>
                             ${ddayText ? `<span class="ml-1.5 text-[10.5px] font-bold">(${esc(ddayText)})</span>` : ''}
                           </div>
                           <button type="button" onclick="markPreorderBalancePaid('${item.id}')"
-                                  class="px-2.5 py-1 rounded-lg bg-rose-500 text-white text-[10.5px] font-bold">
+                                  class="px-2.5 py-1 rounded-lg bg-rose-500 text-white text-[10.5px] font-bold shrink-0">
                             ✓ 잔금 결제완료
                           </button>
                         </div>
@@ -32522,6 +32682,9 @@
             </div>`
           : `<p class="text-xs py-8 text-center" style="color: var(--ink-soft);">기다리는 예약구매·미발매 굿즈가 없습니다. 위에서 발매 예정 아이템을 등록해 두세요!</p>`;
 
+        const formCur = editingItem ? (editingItem.currency || 'KRW') : 'KRW';
+        const formPayType = editingItem ? (editingItem.payType || 'full') : 'full';
+
         container.innerHTML = `
           <div class="max-w-[1240px] mx-auto space-y-5">
             <!-- 상단 요약 배너 -->
@@ -32535,9 +32698,10 @@
                 <p class="text-xl font-bold tabular-nums mt-0.5" style="color: var(--accent);">${thisMonthCount}건</p>
               </div>
               <div class="cozy-card rounded-2xl p-4 flex items-center justify-between gap-2">
-                <div>
-                  <p class="text-xs font-bold" style="color: var(--ink-soft);">💳 미납 잔금 총액</p>
-                  <p class="text-xl font-bold tabular-nums mt-0.5 text-rose-600">₩${totalUnpaidBalance.toLocaleString('ko-KR')}</p>
+                <div class="min-w-0">
+                  <p class="text-xs font-bold" style="color: var(--ink-soft);">💳 미납 잔금 총액 (원화 환산)</p>
+                  <p class="text-xl font-bold tabular-nums mt-0.5 text-rose-600">${fxUnpaidSummary ? '≈ ' : ''}₩${totalUnpaidKrw.toLocaleString('ko-KR')}</p>
+                  ${fxUnpaidSummary ? `<p class="text-[10.5px] font-bold tabular-nums truncate mt-0.5" style="color: var(--ink-soft);">외화 미납: ${esc(fxUnpaidSummary)}</p>` : ''}
                 </div>
                 <button type="button" onclick="toggleHideArrivedPreorders()" class="px-2.5 py-1.5 rounded-xl cozy-btn text-[11px] font-bold shrink-0">
                   ${hideArrivedPreorders ? `수령완료 포함 (${list.length})` : '미수령만 보기'}
@@ -32545,29 +32709,60 @@
               </div>
             </div>
 
-            <!-- 새 예약구매 등록 폼 -->
-            <div class="cozy-card rounded-2xl p-4 sm:p-5 space-y-3">
-              <p class="text-xs sm:text-sm font-bold">➕ 새 예약구매(프리오더) · 펀딩 · 미발매 굿즈 등록</p>
-              <div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5 items-end">
+            <!-- 새 예약구매 등록 / 수정 겸용 폼 -->
+            <div id="po-form-card" class="cozy-card rounded-2xl p-4 sm:p-5 space-y-3"
+                 style="${editingItem ? 'border: 1.5px solid var(--accent);' : ''}">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <p class="text-xs sm:text-sm font-bold">
+                  ${editingItem ? `✏️ 예약구매(프리오더) 수정 중: ${esc(editingItem.title)}` : '➕ 새 예약구매(프리오더) · 펀딩 · 미발매 굿즈 등록'}
+                </p>
+                <div class="flex items-center gap-2">
+                  <span id="po-fx-live-hint" class="text-[11px] font-bold tabular-nums" style="color: var(--accent);"></span>
+                  ${editingItem ? `
+                    <button type="button" onclick="cancelEditPreorderItem()" class="px-2.5 py-1 rounded-lg cozy-btn text-xs font-bold">수정 취소 ✕</button>
+                  ` : ''}
+                </div>
+              </div>
+
+              <div class="grid grid-cols-2 sm:grid-cols-6 gap-2.5 items-end">
                 <div class="col-span-2">
                   <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">예약 상품명</label>
-                  <input id="po-title" type="text" placeholder="예: 넨도로이드 / LP / 공식 굿즈"
+                  <input id="po-title" type="text" spellcheck="false"
+                         value="${editingItem ? esc(editingItem.title) : ''}"
+                         placeholder="예: 넨도로이드 / LP / 공식 굿즈"
+                         onkeydown="if(event.key==='Enter') addPreorderItem()"
                          class="w-full px-3 py-1.5 rounded-xl theme-input text-xs font-bold" />
                 </div>
                 <div>
                   <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">구매처·플랫폼</label>
-                  <input id="po-shop" type="text" placeholder="아미아미·위버스·텀블벅"
+                  <input id="po-shop" type="text" spellcheck="false"
+                         value="${editingItem ? esc(editingItem.shop) : ''}"
+                         placeholder="아미아미·타오바오·위버스"
+                         onkeydown="if(event.key==='Enter') addPreorderItem()"
                          class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold" />
                 </div>
                 <div>
                   <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">발매·발송 예정월</label>
-                  <input id="po-release-ym" type="month" value="${thisYm}"
+                  <input id="po-release-ym" type="month"
+                         value="${editingItem ? esc(editingItem.releaseYm) : thisYm}"
                          class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums" />
                 </div>
-                <div>
-                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">총 상품 금액(원)</label>
-                  <input id="po-total-price" type="number" min="0" step="1000" placeholder="65000"
-                         class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums" />
+                <div class="col-span-2">
+                  <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">통화 · 총 상품 금액</label>
+                  <div class="flex gap-1.5">
+                    <select id="po-currency" onchange="onPoCurrencyOrPriceInput()"
+                            class="px-2 py-1.5 rounded-xl theme-input text-xs font-bold shrink-0">
+                      ${Object.values(PO_CURRENCIES).map(c => `
+                        <option value="${c.code}" ${formCur === c.code ? 'selected' : ''}>${c.code} (${c.symbol})</option>
+                      `).join('')}
+                    </select>
+                    <input id="po-total-price" type="number" min="0" step="any"
+                           value="${editingItem ? Number(editingItem.totalPrice || 0) : ''}"
+                           placeholder="예: 6500"
+                           oninput="onPoCurrencyOrPriceInput()"
+                           onkeydown="if(event.key==='Enter') addPreorderItem()"
+                           class="w-full min-w-0 px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums" />
+                  </div>
                 </div>
               </div>
 
@@ -32576,31 +32771,41 @@
                   <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">결제 상태</label>
                   <select id="po-pay-type" onchange="onPoPayTypeChange(this.value)"
                           class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold">
-                    <option value="full">💳 전액 결제 완료</option>
-                    <option value="deposit">⏳ 예약금만 결제 (잔금 있음)</option>
+                    <option value="full" ${formPayType === 'full' ? 'selected' : ''}>💳 전액 결제 완료</option>
+                    <option value="deposit" ${formPayType === 'deposit' ? 'selected' : ''}>⏳ 예약금만 결제 (잔금 있음)</option>
                   </select>
                 </div>
 
-                <div id="po-deposit-fields" class="hidden sm:col-span-2 grid grid-cols-2 gap-2">
+                <div id="po-deposit-fields" class="${formPayType === 'deposit' ? '' : 'hidden'} sm:col-span-2 grid grid-cols-2 gap-2">
                   <div>
-                    <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">먼저 낸 예약금(원)</label>
-                    <input id="po-deposit-paid" type="number" min="0" step="1000" placeholder="15000"
+                    <label id="po-deposit-label" class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">먼저 낸 예약금 (${formCur})</label>
+                    <input id="po-deposit-paid" type="number" min="0" step="any"
+                           value="${editingItem && formPayType === 'deposit' ? Number(editingItem.depositPaid || 0) : ''}"
+                           placeholder="예: 1500"
+                           oninput="onPoCurrencyOrPriceInput()"
                            class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold tabular-nums" />
                   </div>
                   <div>
                     <label class="block text-[10.5px] font-bold mb-1" style="color: var(--ink-soft);">잔금 결제 마감일</label>
                     <input id="po-due-date" type="date"
+                           value="${editingItem ? esc(editingItem.dueDate || '') : ''}"
                            class="w-full px-2.5 py-1.5 rounded-xl theme-input text-xs font-bold" />
                   </div>
                 </div>
 
                 <div class="sm:col-span-3 flex items-center gap-2" id="po-memo-submit-row">
-                  <input id="po-memo" type="text" placeholder="주문번호 · 특전 메모 (선택)"
+                  <input id="po-memo" type="text" spellcheck="false"
+                         value="${editingItem ? esc(editingItem.memo || '') : ''}"
+                         placeholder="주문번호 · 특전 메모 (선택)"
                          onkeydown="if(event.key==='Enter') addPreorderItem()"
                          class="flex-1 min-w-[140px] px-3 py-1.5 rounded-xl theme-input text-xs" />
+                  ${editingItem ? `
+                    <button type="button" onclick="cancelEditPreorderItem()"
+                            class="px-3.5 py-2 rounded-xl cozy-btn text-xs font-bold shrink-0">취소</button>
+                  ` : ''}
                   <button type="button" onclick="addPreorderItem()"
                           class="px-4 py-2 rounded-xl cozy-btn accent-btn text-xs font-bold shrink-0">
-                    + 프리오더 등록
+                    ${editingItem ? '✓ 수정 저장' : '+ 프리오더 등록'}
                   </button>
                 </div>
               </div>
@@ -32610,6 +32815,8 @@
             ${cardsHTML}
           </div>
         `;
+
+        updatePoCurrencyLiveHint();
       }
 
       const origRenderWish = window.renderWish;
