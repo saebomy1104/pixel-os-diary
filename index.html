@@ -38719,6 +38719,87 @@
       }
     })();
 
+    // ==================== [가계부 패치] 현금지갑·선불카드 마이너스 잔액 표시 허용 ('잔액 미설정' 방지) ====================
+    (function applyNegativeCashWalletBalancePatch() {
+      function formatSignedWon(amount) {
+        const n = Math.round(Number(amount) || 0);
+        if (n < 0) return '-' + formatWon(Math.abs(n));
+        return formatWon(n);
+      }
+
+      // 1) 내 지갑 카드에서 0원 및 마이너스(-) 잔액도 '잔액 미설정' 대신 실제 남은 잔액으로 표시
+      const origBuildPmCard = window.buildPaymentMethodCardHTML;
+      if (typeof origBuildPmCard === 'function' && !origBuildPmCard.__negBalanceHooked) {
+        window.buildPaymentMethodCardHTML = function (pm, stats) {
+          if (pm && (pm.type === 'cash' || pm.type === 'voucher')) {
+            const tempPm = { ...pm, initialBalance: 1 };
+            let html = origBuildPmCard.call(this, tempPm, stats);
+            const mStat = stats?.perMethod?.[pm.id] || { remainingBalance: Number(pm.initialBalance) || 0 };
+            const bal = Math.round(Number(mStat.remainingBalance) || 0);
+            if (bal < 0) {
+              html = html.replace(formatWon(mStat.remainingBalance), formatSignedWon(bal));
+            }
+            return html;
+          }
+          return origBuildPmCard.apply(this, arguments);
+        };
+        window.buildPaymentMethodCardHTML.__negBalanceHooked = true;
+      }
+
+      // 2) 결제수단 추가·편집 모달에서 마이너스 초기 잔액 입력 및 유지 허용
+      const origOpenPmModal = window.openPaymentMethodModal;
+      if (typeof origOpenPmModal === 'function' && !origOpenPmModal.__negBalanceHooked) {
+        window.openPaymentMethodModal = function (editId = '') {
+          const ret = origOpenPmModal.apply(this, arguments);
+          const balInp = document.getElementById('pm-initial-balance-input');
+          if (balInp) {
+            balInp.removeAttribute('min');
+            balInp.placeholder = '0 (마이너스는 - 붙여서 입력 가능)';
+            const existing = editId
+              ? (state?.budget?.paymentMethods || []).find(m => m.id === editId)
+              : null;
+            if (existing && (existing.type === 'cash' || existing.type === 'voucher')) {
+              balInp.value = Math.round(Number(existing.initialBalance) || 0);
+            }
+          }
+          return ret;
+        };
+        window.openPaymentMethodModal.__negBalanceHooked = true;
+      }
+
+      const origSavePmModal = window.savePaymentMethodFromModal;
+      if (typeof origSavePmModal === 'function' && !origSavePmModal.__negBalanceHooked) {
+        window.savePaymentMethodFromModal = function () {
+          const editId = document.getElementById('pm-edit-id')?.value || '';
+          const rawVal = document.getElementById('pm-initial-balance-input')?.value ?? '';
+          const parsedBal = rawVal === '' ? 0 : Math.round(Number(rawVal) || 0);
+          const prevLen = (state?.budget?.paymentMethods || []).length;
+
+          const ret = origSavePmModal.apply(this, arguments);
+
+          const modalClosed = document.getElementById('payment-method-modal')?.classList.contains('hidden');
+          if (modalClosed && parsedBal < 0) {
+            const list = state?.budget?.paymentMethods || [];
+            const target = editId
+              ? list.find(m => m.id === editId)
+              : (list.length > prevLen ? list[list.length - 1] : null);
+
+            if (target && (target.type === 'cash' || target.type === 'voucher')) {
+              target.initialBalance = parsedBal;
+              if (typeof saveState === 'function') saveState();
+              if (typeof renderBudget === 'function') renderBudget();
+            }
+          }
+          return ret;
+        };
+        window.savePaymentMethodFromModal.__negBalanceHooked = true;
+      }
+
+      if (typeof winState !== 'undefined' && winState.budget?.open && typeof renderBudget === 'function') {
+        renderBudget();
+      }
+    })();
+
   </script>
 </body>
 </html>
