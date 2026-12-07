@@ -40640,7 +40640,7 @@
       }
     })();
 
-    // ==================== [먼슬리 패치] 시간 배지 직각·중앙정렬 & 공휴일 카테고리 일정 자동 등록 ====================
+// ==================== [먼슬리 패치 v2] 시간 배지 직각·중앙정렬 & 공휴일 카테고리 일정 자동 등록 ====================
     (function applyTimedBadgeAndHolidayCategoryPatch() {
       const HOLIDAY_CAT_ID = 'cat_kr_holiday';
       const CACHE_PREFIX = 'cozy_kr_holidays_v1_';
@@ -40682,8 +40682,8 @@
         }
       };
 
-      const syncedYears = new Set();
       const fetchingYears = new Set();
+      let isMergingHolidays = false;
 
       // 1) 시간 배지 뾰족한 사각형 + 수직 중앙 정렬 & 기존 빨간 공휴일 표시 숨김
       function injectFixStyles() {
@@ -40691,7 +40691,6 @@
         const st = document.createElement('style');
         st.id = 'timed-badge-sharp-and-holiday-cat-style';
         st.textContent = `
-          /* 시간 지정 일정 바 & 직각 시간 배지 중앙 정렬 */
           #desktop-root .md-timed-single-bar {
             display: flex !important;
             align-items: center !important;
@@ -40725,8 +40724,6 @@
             line-height: 1.2 !important;
             display: block !important;
           }
-
-          /* 기존 별도 공휴일 빨간 숫자 · 배지 · 설정 카드 숨김 */
           #desktop-root .kr-holiday-name-badge,
           #kr-holiday-settings-card {
             display: none !important;
@@ -40747,7 +40744,6 @@
         document.querySelectorAll('.kr-holiday-num').forEach(el => el.classList.remove('kr-holiday-num'));
       }
 
-      // 2) '공휴일' 카테고리 자동 생성 (이미 있으면 재사용)
       function ensureHolidayCategory() {
         if (!Array.isArray(state?.categories)) state.categories = [];
         let cat = state.categories.find(c => c.id === HOLIDAY_CAT_ID || String(c.name || '').trim() === '공휴일');
@@ -40796,66 +40792,61 @@
         return null;
       }
 
-      function mergeHolidaysIntoEvents(year, holidayMap) {
-        if (!holidayMap || typeof state === 'undefined' || !state) return false;
-        if (!Array.isArray(state.events)) state.events = [];
+      function mergeHolidaysIntoEvents(holidayMap) {
+        if (isMergingHolidays || !holidayMap || typeof state === 'undefined' || !state) return false;
+        isMergingHolidays = true;
+        try {
+          if (!Array.isArray(state.events)) state.events = [];
+          const { cat, created: catCreated } = ensureHolidayCategory();
+          let changed = catCreated;
 
-        const { cat, created: catCreated } = ensureHolidayCategory();
-        let changed = catCreated;
+          Object.entries(holidayMap).forEach(([dateKey, rawTitle]) => {
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return;
+            const title = formatHolidayName(rawTitle);
+            if (!title) return;
 
-        Object.entries(holidayMap).forEach(([dateKey, rawTitle]) => {
-          if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return;
-          const title = formatHolidayName(rawTitle);
-          if (!title) return;
+            const evId = `ev_krhol_${dateKey}`;
+            const existing = state.events.find(e =>
+              e.id === evId ||
+              (e.date === dateKey && e.categoryId === cat.id && e.title === title)
+            );
 
-          const evId = `ev_krhol_${dateKey}`;
-          const existing = state.events.find(e =>
-            e.id === evId ||
-            (e.date === dateKey && e.categoryId === cat.id && e.title === title)
-          );
+            if (!existing) {
+              state.events.push({
+                id: evId,
+                date: dateKey,
+                title,
+                categoryId: cat.id,
+                repeatYearly: false,
+                isAutoHoliday: true
+              });
+              changed = true;
+            }
+          });
 
-          if (!existing) {
-            state.events.push({
-              id: evId,
-              date: dateKey,
-              title,
-              categoryId: cat.id,
-              repeatYearly: false,
-              isAutoHoliday: true
-            });
-            changed = true;
+          if (changed) {
+            if (typeof saveState === 'function') saveState();
+            if (typeof winState !== 'undefined' && winState.diary?.open && typeof renderDiary === 'function') {
+              renderDiary();
+            }
+            if (typeof renderDesktopWidgets === 'function') renderDesktopWidgets();
           }
-        });
-
-        if (changed) {
-          if (typeof saveState === 'function') saveState();
-          if (typeof winState !== 'undefined' && winState.diary?.open && typeof renderDiary === 'function') {
-            renderDiary();
-          }
-          if (typeof renderDesktopWidgets === 'function') renderDesktopWidgets();
+          return changed;
+        } finally {
+          isMergingHolidays = false;
         }
-        return changed;
       }
 
       async function syncHolidaysForYear(year) {
         const yr = Number(year);
         if (!yr || yr < 2000 || yr > 2100) return;
 
+        // 1) 캐시 또는 기본 폴백 데이터로 빠져있는 공휴일이 있으면 즉시 채우기 (Firebase 덮어쓰기 대응)
         const cached = getCachedHolidays(yr);
-        if (cached) {
-          if (!syncedYears.has(yr)) {
-            syncedYears.add(yr);
-            mergeHolidaysIntoEvents(yr, cached);
-          }
-          return;
-        }
+        mergeHolidaysIntoEvents(cached || buildFallbackHolidays(yr));
 
-        if (!syncedYears.has(yr)) {
-          syncedYears.add(yr);
-          mergeHolidaysIntoEvents(yr, buildFallbackHolidays(yr));
-        }
-
-        if (fetchingYears.has(yr)) return;
+        // 2) 캐시가 없을 때만 온라인 공휴일 JSON 조회
+        if (cached || fetchingYears.has(yr)) return;
         fetchingYears.add(yr);
         try {
           const res = await fetch(`https://holidays.hyunbin.page/${yr}.json`);
@@ -40871,7 +40862,7 @@
               });
               if (Object.keys(map).length > 0) {
                 try { localStorage.setItem(CACHE_PREFIX + yr, JSON.stringify({ ts: Date.now(), map })); } catch (e) {}
-                mergeHolidaysIntoEvents(yr, map);
+                mergeHolidaysIntoEvents(map);
               }
             }
           }
@@ -40881,31 +40872,36 @@
         }
       }
 
-      // 달력 이동 시 해당 연도 공휴일 자동 채우기
-      ['renderDiary', 'shiftWidgetMiniCal'].forEach((fnName) => {
+      function ensureVisibleYearsHolidays() {
+        disableOldHolidayOverlay();
+        const curY = (typeof cursorDate !== 'undefined' && cursorDate instanceof Date)
+          ? cursorDate.getFullYear()
+          : new Date().getFullYear();
+        syncHolidaysForYear(curY);
+
+        if (typeof widgetMiniCalDate !== 'undefined' && widgetMiniCalDate instanceof Date) {
+          const miniY = widgetMiniCalDate.getFullYear();
+          if (miniY !== curY) syncHolidaysForYear(miniY);
+        }
+      }
+
+      // 달력 및 위젯이 다시 그려질 때마다(Firebase 동기화 직후 포함) 공휴일 누락 자동 복구
+      ['renderDiary', 'renderDesktopWidgets', 'shiftWidgetMiniCal'].forEach((fnName) => {
         const orig = window[fnName];
-        if (typeof orig === 'function' && !orig.__holCatHooked) {
+        if (typeof orig === 'function' && !orig.__holCatHookedV2) {
           window[fnName] = function () {
             const ret = orig.apply(this, arguments);
-            disableOldHolidayOverlay();
-            if (typeof cursorDate !== 'undefined' && cursorDate instanceof Date) {
-              syncHolidaysForYear(cursorDate.getFullYear());
-            }
-            if (typeof widgetMiniCalDate !== 'undefined' && widgetMiniCalDate instanceof Date) {
-              syncHolidaysForYear(widgetMiniCalDate.getFullYear());
-            }
+            if (!isMergingHolidays) ensureVisibleYearsHolidays();
             return ret;
           };
-          window[fnName].__holCatHooked = true;
+          window[fnName].__holCatHookedV2 = true;
         }
       });
 
       function bootPatch() {
         injectFixStyles();
-        disableOldHolidayOverlay();
-        const thisYear = new Date().getFullYear();
-        syncHolidaysForYear(thisYear);
-        syncHolidaysForYear(thisYear + 1);
+        ensureVisibleYearsHolidays();
+        syncHolidaysForYear(new Date().getFullYear() + 1);
       }
 
       if (document.readyState === 'loading') {
