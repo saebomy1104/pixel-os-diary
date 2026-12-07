@@ -38800,6 +38800,681 @@
       }
     })();
 
+    // ==================== [맛집·카페 패치] 가고 싶은 곳 & 레시피·홈카페 4열 세로형 카드 + 사진 추가·수정 ====================
+    (function applyGourmetPortraitFourColAndPhotoPatch() {
+      const FOUR_COL_PORTRAIT_GRID = 'grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4';
+
+      const RECIPE_KIND_ICONS = {
+        '홈카페·원두': '☕',
+        '간단 자취요리': '🍳',
+        '다이어트식': '🥗',
+        '베이킹·디저트': '🧁',
+        '안주·특식': '🍲'
+      };
+
+      let gwishFormDraftImage = '';
+      let gwishEditDraftCat = 'cafe';
+      let gwishEditDraftImage = '';
+
+      // 1) 세로형 카드 비율 및 말줄임 보조 스타일 주입
+      function ensureGourmetPortraitStylesAndModal() {
+        if (!document.getElementById('gourmet-portrait-4col-style')) {
+          const st = document.createElement('style');
+          st.id = 'gourmet-portrait-4col-style';
+          st.textContent = `
+            #gourmet-content .grm-portrait-card {
+              display: flex;
+              flex-direction: column;
+              justify-content: space-between;
+              min-height: 430px;
+              height: 100%;
+            }
+            #gourmet-content .grm-portrait-photo-box {
+              position: relative;
+              width: 100%;
+              aspect-ratio: 4 / 4.2;
+              overflow: hidden;
+              flex-shrink: 0;
+              border-bottom: 1px solid var(--line-subtle);
+            }
+            #gourmet-content .grm-portrait-photo-box > img {
+              width: 100%;
+              height: 100%;
+              object-fit: cover;
+              display: block;
+            }
+            .grm-clamp-2 {
+              display: -webkit-box;
+              -webkit-line-clamp: 2;
+              -webkit-box-orient: vertical;
+              overflow: hidden;
+            }
+            .grm-clamp-4 {
+              display: -webkit-box;
+              -webkit-line-clamp: 4;
+              -webkit-box-orient: vertical;
+              overflow: hidden;
+            }
+          `;
+          document.head.appendChild(st);
+        }
+
+        // 가고 싶은 곳(위시 스팟) 전용 수정 + 사진 편집 모달 주입
+        if (!document.getElementById('gourmet-wish-edit-modal')) {
+          const modal = document.createElement('div');
+          modal.id = 'gourmet-wish-edit-modal';
+          modal.className = 'hidden fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-4 select-text';
+          modal.onclick = (e) => { if (e.target === modal) closeModal('gourmet-wish-edit-modal'); };
+          modal.innerHTML = `
+            <div class="os-window w-full max-w-lg rounded-2xl p-5 sm:p-6 max-h-[92vh] overflow-y-auto space-y-4" onclick="event.stopPropagation()">
+              <div class="flex items-center justify-between pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
+                <h3 class="text-base sm:text-lg font-bold">📌 가고 싶은 맛집 · 카페 수정</h3>
+                <button type="button" onclick="closeModal('gourmet-wish-edit-modal')" class="text-sm font-bold px-2 py-1 rounded-lg hover:opacity-70">✕</button>
+              </div>
+
+              <div class="space-y-3 text-xs sm:text-sm">
+                <input type="hidden" id="gwedit-id" value="" />
+                <input type="hidden" id="gwedit-lat" value="" />
+                <input type="hidden" id="gwedit-lng" value="" />
+                <input type="hidden" id="gwedit-addr" value="" />
+
+                <div>
+                  <label class="block text-xs font-bold mb-1.5" style="color: var(--ink-mid);">카테고리</label>
+                  <div id="gwedit-cat-buttons" class="flex flex-wrap gap-1.5"></div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">동네 · 지역</label>
+                    <input id="gwedit-area" type="text" spellcheck="false" placeholder="예: 성수, 망원"
+                           class="w-full px-3 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold" />
+                  </div>
+                  <div class="sm:col-span-2">
+                    <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">가게 · 카페 이름</label>
+                    <div class="flex gap-1.5">
+                      <input id="gwedit-name" type="text" spellcheck="false" placeholder="가게 이름"
+                             onkeydown="if(event.key==='Enter') saveGourmetWishEditModal()"
+                             class="flex-1 px-3 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold" />
+                      <button type="button" onclick="searchGourmetWishEditCoords()"
+                              class="px-2.5 py-2 rounded-xl cozy-btn text-xs font-bold shrink-0" title="동네+가게명으로 지도 핀 연결">📍핀 찾기</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">먹고 싶은 메뉴 (선택)</label>
+                    <input id="gwedit-menu" type="text" spellcheck="false" placeholder="예: 피스타치오 케이크, 마제소바"
+                           class="w-full px-3 py-1.5 rounded-xl theme-input text-xs sm:text-sm" />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">저장 출처 (선택)</label>
+                    <input id="gwedit-source" type="text" spellcheck="false" placeholder="예: 인스타, 유튜브, 친구 추천"
+                           class="w-full px-3 py-1.5 rounded-xl theme-input text-xs sm:text-sm" />
+                  </div>
+                </div>
+
+                <div>
+                  <label class="block text-xs font-bold mb-1" style="color: var(--ink-mid);">영업시간 · 웨이팅 · 메모 (선택)</label>
+                  <textarea id="gwedit-memo" rows="2" spellcheck="false" placeholder="휴무일, 예약 링크, 오픈런 팁 등"
+                            class="w-full p-2.5 rounded-xl theme-input text-xs sm:text-sm leading-relaxed resize-y"></textarea>
+                </div>
+
+                <div class="cozy-sub-card p-3 rounded-xl flex items-center justify-between gap-3">
+                  <div class="flex items-center gap-3 min-w-0">
+                    <div id="gwedit-img-preview" class="w-16 h-16 rounded-xl overflow-hidden shrink-0 flex items-center justify-center text-[10px]"
+                         style="background-color: var(--paper-card); border: 1px dashed var(--border-soft); color: var(--ink-soft);">
+                      위시사진
+                    </div>
+                    <div class="min-w-0">
+                      <p class="text-xs font-bold">메뉴 캡처 · 참고 사진 (선택)</p>
+                      <p id="gwedit-pin-status" class="text-[11px] truncate" style="color: var(--ink-soft);">카드 상단에 세로형으로 예쁘게 표시됩니다.</p>
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <label class="px-2.5 py-1.5 rounded-lg cozy-btn text-xs font-bold cursor-pointer">
+                      📷 사진 선택
+                      <input type="file" accept="image/*" onchange="handleGourmetWishEditImageUpload(this.files)" class="hidden" />
+                    </label>
+                    <button type="button" id="gwedit-clear-img-btn" onclick="clearGourmetWishEditImage()"
+                            class="hidden px-2 py-1.5 rounded-lg cozy-btn text-xs font-bold text-red-500">삭제</button>
+                  </div>
+                </div>
+
+                <div class="pt-1 flex items-center justify-between gap-2">
+                  <button type="button" onclick="deleteGourmetWishFromEditModal()"
+                          class="px-3.5 py-2 rounded-xl cozy-btn text-xs font-bold text-red-500">삭제</button>
+                  <div class="flex-1 flex justify-end gap-2">
+                    <button type="button" onclick="closeModal('gourmet-wish-edit-modal')" class="px-4 py-2 rounded-xl cozy-btn text-xs font-bold">취소</button>
+                    <button type="button" onclick="saveGourmetWishEditModal()" class="px-5 py-2 rounded-xl cozy-btn accent-btn text-xs sm:text-sm font-bold">저장하기</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          `;
+          document.body.appendChild(modal);
+        }
+      }
+
+      // 2) 카드 위 원클릭 사진 바로 넣기 / 변경 핸들러 (위시 & 레시피 공통)
+      window.quickUploadGourmetWishPhoto = async function (wishId, files) {
+        if (!files || !files[0]) return;
+        try {
+          const compressed = await compressImage(files[0], 760, 0.8);
+          const g = ensureGourmetState();
+          const target = (g.wishlist || []).find(w => w.id === wishId);
+          if (!target) return;
+          target.image = compressed;
+          saveState();
+          renderGourmet();
+          showToast(`'${target.name}' 사진이 등록되었습니다!`);
+        } catch (e) {
+          showToast('이미지를 불러오지 못했습니다.');
+        }
+      };
+
+      window.quickUploadGourmetRecipePhoto = async function (recipeId, files) {
+        if (!files || !files[0]) return;
+        try {
+          const compressed = await compressImage(files[0], 760, 0.8);
+          const g = ensureGourmetState();
+          const target = (g.recipes || []).find(r => r.id === recipeId);
+          if (!target) return;
+          target.image = compressed;
+          saveState();
+          renderGourmet();
+          showToast(`'${target.title}' 사진이 등록되었습니다!`);
+        } catch (e) {
+          showToast('이미지를 불러오지 못했습니다.');
+        }
+      };
+
+      // 상단 위시 등록 폼 사진 첨부 핸들러
+      window.handleGourmetWishFormPhoto = async function (files) {
+        if (!files || !files[0]) return;
+        try {
+          gwishFormDraftImage = await compressImage(files[0], 760, 0.8);
+          refreshGourmetWishFormPhotoUI();
+          showToast('위시 사진이 첨부되었습니다. [저장]을 눌러 등록하세요!');
+        } catch (e) {
+          showToast('이미지를 불러오지 못했습니다.');
+        }
+      };
+
+      window.clearGourmetWishFormPhoto = function () {
+        gwishFormDraftImage = '';
+        refreshGourmetWishFormPhotoUI();
+      };
+
+      function refreshGourmetWishFormPhotoUI() {
+        const preview = document.getElementById('gwish-form-photo-preview');
+        const clearBtn = document.getElementById('gwish-form-photo-clear');
+        const labelTxt = document.getElementById('gwish-form-photo-label');
+        if (preview) {
+          if (gwishFormDraftImage) {
+            preview.classList.remove('hidden');
+            preview.innerHTML = `<img src="${gwishFormDraftImage}" alt="미리보기" class="w-full h-full object-cover" />`;
+          } else {
+            preview.classList.add('hidden');
+            preview.innerHTML = '';
+          }
+        }
+        if (clearBtn) clearBtn.classList.toggle('hidden', !gwishFormDraftImage);
+        if (labelTxt) labelTxt.textContent = gwishFormDraftImage ? '📷 사진 변경' : '📷 사진 첨부';
+      }
+
+      // 3) [가고 싶은 곳] 4열 세로형 렌더링 교체
+      window.renderGourmetWishlistTab = function (container) {
+        ensureGourmetPortraitStylesAndModal();
+        const g = ensureGourmetState();
+        const enabledCats = getEnabledGourmetCategories();
+        const wishes = (g.wishlist || []).filter(w => isGourmetCategoryEnabled(w.category));
+
+        const cardsHTML = wishes.length > 0
+          ? `<div class="${FOUR_COL_PORTRAIT_GRID}">
+              ${wishes.map(w => {
+                const cMeta = getGourmetCategoryMeta(w.category);
+                const hasImg = Boolean(w.image);
+                return `
+                  <article onclick="openGourmetWishEditModal('${escapeHtml(w.id)}')"
+                           class="cozy-card rounded-2xl overflow-hidden grm-portrait-card cursor-pointer hover:shadow-md transition-all group">
+                    <div class="flex flex-col flex-1">
+                      <!-- 카드 상단 헤더 -->
+                      <div class="px-3.5 py-2 flex items-center justify-between gap-1.5 text-[#2E231D]"
+                           style="background: linear-gradient(135deg, ${cMeta.color} 0%, color-mix(in srgb, ${cMeta.color} 55%, #FFFFFF) 100%); border-bottom: 1px solid rgba(60,45,35,0.08);">
+                        <span class="text-xs font-bold truncate">${escapeHtml(cMeta.icon)} ${escapeHtml(cMeta.label)}</span>
+                        <div class="flex items-center gap-1 shrink-0">
+                          ${w.area ? `<span class="px-2 py-0.5 rounded-full bg-white/75 text-[10px] font-bold truncate max-w-[96px]">📍 ${escapeHtml(w.area)}</span>` : ''}
+                          ${w.lat && w.lng ? `<span class="px-1.5 py-0.5 rounded-full bg-white/75 text-[9.5px] font-bold">핀✓</span>` : ''}
+                        </div>
+                      </div>
+
+                      <!-- 세로형 사진 영역 -->
+                      <div class="grm-portrait-photo-box" style="background-color: color-mix(in srgb, ${cMeta.color} 22%, var(--surface-sub));">
+                        ${hasImg ? `
+                          <img src="${w.image}" alt="${escapeHtml(w.name)}" class="group-hover:scale-[1.03] transition-transform duration-300" />
+                          <div class="absolute bottom-2 right-2 flex items-center gap-1" onclick="event.stopPropagation()">
+                            <button type="button" onclick="openLightbox(this.closest('.grm-portrait-photo-box')?.querySelector('img')?.src)"
+                                    class="px-2 py-1 rounded-lg bg-black/55 text-white text-[10px] font-bold backdrop-blur-sm hover:bg-black/75">🔍</button>
+                            <label class="px-2 py-1 rounded-lg bg-black/55 text-white text-[10px] font-bold backdrop-blur-sm hover:bg-black/75 cursor-pointer">
+                              📷 변경
+                              <input type="file" accept="image/*" onchange="quickUploadGourmetWishPhoto('${escapeHtml(w.id)}', this.files)" class="hidden" />
+                            </label>
+                          </div>
+                        ` : `
+                          <div class="w-full h-full flex flex-col items-center justify-center gap-2 p-4 text-center">
+                            <span class="text-3xl opacity-70 select-none">${escapeHtml(cMeta.icon)}</span>
+                            <label onclick="event.stopPropagation()"
+                                   class="px-3 py-1.5 rounded-xl cozy-btn text-[11px] font-bold cursor-pointer shadow-sm">
+                              📷 사진 넣기
+                              <input type="file" accept="image/*" onchange="quickUploadGourmetWishPhoto('${escapeHtml(w.id)}', this.files)" class="hidden" />
+                            </label>
+                          </div>
+                        `}
+                      </div>
+
+                      <!-- 카드 본문 -->
+                      <div class="p-3.5 sm:p-4 flex-1 flex flex-col gap-2">
+                        <div class="flex items-start justify-between gap-1.5">
+                          <h4 class="text-sm sm:text-base font-bold leading-snug grm-clamp-2 break-words">${escapeHtml(w.name)}</h4>
+                          ${w.source ? `<span class="text-[10px] px-2 py-0.5 rounded-full cozy-sub-card font-bold shrink-0">${escapeHtml(w.source)}</span>` : ''}
+                        </div>
+
+                        ${w.targetMenu ? `
+                          <div class="px-2.5 py-1.5 rounded-xl cozy-sub-card text-xs font-bold flex items-center gap-1.5" style="color: var(--accent);">
+                            <span class="shrink-0">🍴</span>
+                            <span class="truncate">${escapeHtml(w.targetMenu)}</span>
+                          </div>
+                        ` : ''}
+
+                        ${w.memo ? `
+                          <p class="text-xs leading-relaxed grm-clamp-4 whitespace-pre-wrap" style="color: var(--ink-mid);">${escapeHtml(w.memo)}</p>
+                        ` : ''}
+                      </div>
+                    </div>
+
+                    <!-- 하단 액션 푸터 -->
+                    <div class="px-3.5 py-2.5 flex items-center justify-between gap-1.5 text-[11px]"
+                         onclick="event.stopPropagation()"
+                         style="border-top: 1px dashed var(--border-soft); background-color: color-mix(in srgb, var(--surface-sub) 55%, var(--paper-card));">
+                      <button type="button" onclick="convertWishToGourmetCard('${escapeHtml(w.id)}')"
+                              class="px-2.5 py-1 rounded-xl cozy-btn accent-btn text-[11px] font-bold truncate">
+                        🍽️ 다녀옴 · 도감 등록
+                      </button>
+                      <div class="flex items-center gap-1 shrink-0">
+                        <button type="button" onclick="openGourmetWishEditModal('${escapeHtml(w.id)}')"
+                                class="px-2 py-1 rounded-lg cozy-btn font-bold">✎</button>
+                        <button type="button" onclick="deleteGourmetWish('${escapeHtml(w.id)}')"
+                                class="px-1.5 py-1 rounded-lg text-red-400 hover:text-red-600 font-bold">✕</button>
+                      </div>
+                    </div>
+                  </article>
+                `;
+              }).join('')}
+            </div>`
+          : `<div class="cozy-card rounded-2xl p-10 text-center text-xs" style="color: var(--ink-soft);">저장해 둔 가고 싶은 맛집·카페가 없습니다. 인스타나 유튜브에서 본 맛집을 사진과 함께 메모해 두세요!</div>`;
+
+        container.innerHTML = `
+          <div class="max-w-[1440px] mx-auto space-y-5">
+            <div class="cozy-card rounded-2xl p-4 sm:p-5 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2 pb-2" style="border-bottom: 1px solid var(--line-subtle);">
+                <div class="flex items-center gap-2">
+                  <h3 class="text-sm sm:text-base font-bold">📌 가고 싶은 맛집 · 카페 위시 저장 (${wishes.length}곳)</h3>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <div id="gwish-form-photo-preview" class="hidden w-7 h-7 rounded-lg overflow-hidden shrink-0" style="border: 1px solid var(--border-soft);"></div>
+                  <label class="px-2.5 py-1 rounded-lg cozy-btn text-[11px] font-bold cursor-pointer">
+                    <span id="gwish-form-photo-label">📷 사진 첨부</span>
+                    <input type="file" accept="image/*" onchange="handleGourmetWishFormPhoto(this.files)" class="hidden" />
+                  </label>
+                  <button type="button" id="gwish-form-photo-clear" onclick="clearGourmetWishFormPhoto()"
+                          class="hidden px-1.5 py-1 rounded-lg cozy-btn text-[10px] font-bold text-red-500">✕</button>
+                  <button type="button" onclick="searchGourmetWishAddress()" class="px-2.5 py-1 rounded-lg cozy-btn text-[11px] font-bold">
+                    📍 가게+동네로 지도 핀 자동연결
+                  </button>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+                <div>
+                  <label class="block text-[11px] font-bold mb-1" style="color: var(--ink-soft);">카테고리</label>
+                  <select id="gwish-cat-input" class="w-full px-2.5 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold">
+                    ${enabledCats.map(c => `<option value="${c.key}">${escapeHtml(c.icon)} ${escapeHtml(c.label)}</option>`).join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-[11px] font-bold mb-1" style="color: var(--ink-soft);">동네·지역</label>
+                  <input id="gwish-area-input" type="text" spellcheck="false" placeholder="예: 성수, 망원, 광안리"
+                         class="w-full px-3 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold" />
+                </div>
+                <div>
+                  <label class="block text-[11px] font-bold mb-1" style="color: var(--ink-soft);">가게 이름</label>
+                  <input id="gwish-name-input" type="text" spellcheck="false" placeholder="가게·카페명"
+                         onkeydown="if(event.key==='Enter') addGourmetWish()"
+                         class="w-full px-3 py-2 rounded-xl theme-input text-xs sm:text-sm font-bold" />
+                </div>
+                <div>
+                  <label class="block text-[11px] font-bold mb-1" style="color: var(--ink-soft);">궁금한 메뉴</label>
+                  <input id="gwish-menu-input" type="text" spellcheck="false" placeholder="예: 소금빵, 마제소바"
+                         onkeydown="if(event.key==='Enter') addGourmetWish()"
+                         class="w-full px-3 py-2 rounded-xl theme-input text-xs sm:text-sm" />
+                </div>
+                <div>
+                  <label class="block text-[11px] font-bold mb-1" style="color: var(--ink-soft);">출처 (선택)</label>
+                  <input id="gwish-source-input" type="text" spellcheck="false" placeholder="예: 인스타, 유튜브"
+                         class="w-full px-3 py-2 rounded-xl theme-input text-xs sm:text-sm" />
+                </div>
+                <div>
+                  <label class="block text-[11px] font-bold mb-1" style="color: var(--ink-soft);">휴무·메모</label>
+                  <div class="flex gap-1.5">
+                    <input id="gwish-memo-input" type="text" spellcheck="false" placeholder="월요일 휴무 등"
+                           onkeydown="if(event.key==='Enter') addGourmetWish()"
+                           class="w-full px-2.5 py-2 rounded-xl theme-input text-xs" />
+                    <button type="button" onclick="addGourmetWish()" class="px-3.5 py-2 rounded-xl cozy-btn accent-btn text-xs font-bold shrink-0">저장</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            ${cardsHTML}
+          </div>
+        `;
+        refreshGourmetWishFormPhotoUI();
+      };
+
+      window.addGourmetWish = function () {
+        const g = ensureGourmetState();
+        const category = document.getElementById('gwish-cat-input')?.value || 'cafe';
+        const area = (document.getElementById('gwish-area-input')?.value || '').trim();
+        const name = (document.getElementById('gwish-name-input')?.value || '').trim();
+        const targetMenu = (document.getElementById('gwish-menu-input')?.value || '').trim();
+        const source = (document.getElementById('gwish-source-input')?.value || '').trim();
+        const memo = (document.getElementById('gwish-memo-input')?.value || '').trim();
+
+        if (!name) return showToast('가고 싶은 가게·카페 이름을 입력해 주세요.');
+
+        g.wishlist.unshift({
+          id: 'gw_' + Date.now(),
+          category,
+          area,
+          name,
+          targetMenu,
+          source,
+          memo,
+          image: gwishFormDraftImage || '',
+          address: gwishTempCoords?.address || '',
+          lat: gwishTempCoords?.lat || null,
+          lng: gwishTempCoords?.lng || null
+        });
+        gwishTempCoords = null;
+        gwishFormDraftImage = '';
+        saveState();
+        renderGourmet();
+        showToast(`'${name}' 스팟이 위시 리스트에 저장되었습니다!`);
+      };
+
+      // 도감 카드로 변환 시 위시에 넣었던 사진·메모까지 함께 전달
+      window.convertWishToGourmetCard = function (wishId) {
+        const g = ensureGourmetState();
+        const w = (g.wishlist || []).find(x => x.id === wishId);
+        if (!w) return;
+        pendingConvertedGourmetWishId = wishId;
+        openGourmetEntryModal('', w.category, {
+          name: w.name,
+          area: w.area || '',
+          address: w.address || '',
+          lat: w.lat || '',
+          lng: w.lng || '',
+          signatureMenu: w.targetMenu || ''
+        });
+        if (w.image) {
+          gourmetModalDraftImage = w.image;
+          if (typeof renderGourmetEntryImagePreview === 'function') renderGourmetEntryImagePreview();
+        }
+        const revEl = document.getElementById('gentry-review-input');
+        if (revEl && !revEl.value && w.memo) revEl.value = w.memo;
+      };
+
+      // 4) [가고 싶은 곳] 수정 모달 제어 함수들
+      function renderGourmetWishEditCatButtons() {
+        const box = document.getElementById('gwedit-cat-buttons');
+        if (!box) return;
+        const enabledCats = getEnabledGourmetCategories();
+        const curMeta = getGourmetCategoryMeta(gwishEditDraftCat);
+        const list = enabledCats.some(c => c.key === gwishEditDraftCat) ? enabledCats : [curMeta, ...enabledCats];
+        box.innerHTML = list.map(c => {
+          const active = c.key === gwishEditDraftCat;
+          return `
+            <button type="button" onclick="selectGourmetWishEditCat('${escapeHtml(c.key)}')"
+                    class="px-2.5 py-1 rounded-xl text-xs font-bold inline-flex items-center gap-1 transition-all"
+                    style="background-color: ${active ? c.color : 'var(--paper-card)'}; color: ${active ? '#2E231D' : 'var(--ink-dark)'}; border: 1px solid ${active ? 'var(--accent)' : 'var(--border-soft)'};">
+              <span>${escapeHtml(c.icon)}</span><span>${escapeHtml(c.label)}</span>
+            </button>
+          `;
+        }).join('');
+      }
+
+      window.selectGourmetWishEditCat = function (catKey) {
+        gwishEditDraftCat = catKey;
+        renderGourmetWishEditCatButtons();
+      };
+
+      function renderGourmetWishEditImgPreview() {
+        const box = document.getElementById('gwedit-img-preview');
+        const clearBtn = document.getElementById('gwedit-clear-img-btn');
+        if (!box || !clearBtn) return;
+        if (gwishEditDraftImage) {
+          clearBtn.classList.remove('hidden');
+          box.innerHTML = `<img src="${gwishEditDraftImage}" alt="위시 사진" class="w-full h-full object-cover" />`;
+        } else {
+          clearBtn.classList.add('hidden');
+          box.innerHTML = '위시사진';
+        }
+      }
+
+      window.handleGourmetWishEditImageUpload = async function (files) {
+        if (!files || !files[0]) return;
+        try {
+          gwishEditDraftImage = await compressImage(files[0], 760, 0.8);
+          renderGourmetWishEditImgPreview();
+        } catch (e) {
+          showToast('이미지를 불러오지 못했습니다.');
+        }
+      };
+
+      window.clearGourmetWishEditImage = function () {
+        gwishEditDraftImage = '';
+        renderGourmetWishEditImgPreview();
+      };
+
+      window.searchGourmetWishEditCoords = async function () {
+        const q = `${document.getElementById('gwedit-area')?.value || ''} ${document.getElementById('gwedit-name')?.value || ''}`.trim();
+        if (!q) return showToast('가게 이름이나 동네를 입력해 주세요.');
+        try {
+          const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q)}&limit=1&accept-language=ko`);
+          const items = await res.json();
+          if (items && items[0]) {
+            document.getElementById('gwedit-lat').value = items[0].lat;
+            document.getElementById('gwedit-lng').value = items[0].lon;
+            document.getElementById('gwedit-addr').value = items[0].display_name || '';
+            const stEl = document.getElementById('gwedit-pin-status');
+            if (stEl) stEl.textContent = '✓ 지도 핀 좌표가 연결되었습니다!';
+            showToast('지도 좌표가 연결되었습니다!');
+          } else {
+            showToast('일치하는 좌표를 찾지 못했습니다.');
+          }
+        } catch (e) {
+          showToast('네트워크 상태를 확인해 주세요.');
+        }
+      };
+
+      window.openGourmetWishEditModal = function (wishId) {
+        ensureGourmetPortraitStylesAndModal();
+        const g = ensureGourmetState();
+        const item = (g.wishlist || []).find(w => w.id === wishId);
+        if (!item) return;
+
+        document.getElementById('gwedit-id').value = item.id;
+        document.getElementById('gwedit-area').value = item.area || '';
+        document.getElementById('gwedit-name').value = item.name || '';
+        document.getElementById('gwedit-menu').value = item.targetMenu || '';
+        document.getElementById('gwedit-source').value = item.source || '';
+        document.getElementById('gwedit-memo').value = item.memo || '';
+        document.getElementById('gwedit-lat').value = item.lat || '';
+        document.getElementById('gwedit-lng').value = item.lng || '';
+        document.getElementById('gwedit-addr').value = item.address || '';
+
+        const stEl = document.getElementById('gwedit-pin-status');
+        if (stEl) {
+          stEl.textContent = (item.lat && item.lng)
+            ? '✓ 현재 지도 핀이 연결되어 있습니다.'
+            : '카드 상단에 세로형으로 예쁘게 표시됩니다.';
+        }
+
+        gwishEditDraftCat = item.category || 'cafe';
+        gwishEditDraftImage = item.image || '';
+        renderGourmetWishEditCatButtons();
+        renderGourmetWishEditImgPreview();
+
+        document.getElementById('gourmet-wish-edit-modal').classList.remove('hidden');
+      };
+
+      window.saveGourmetWishEditModal = function () {
+        const g = ensureGourmetState();
+        const id = document.getElementById('gwedit-id')?.value;
+        const target = (g.wishlist || []).find(w => w.id === id);
+        if (!target) return;
+
+        const name = (document.getElementById('gwedit-name')?.value || '').trim();
+        if (!name) return showToast('가게 이름을 입력해 주세요.');
+
+        const rawLat = document.getElementById('gwedit-lat')?.value;
+        const rawLng = document.getElementById('gwedit-lng')?.value;
+
+        target.category = gwishEditDraftCat;
+        target.area = (document.getElementById('gwedit-area')?.value || '').trim();
+        target.name = name;
+        target.targetMenu = (document.getElementById('gwedit-menu')?.value || '').trim();
+        target.source = (document.getElementById('gwedit-source')?.value || '').trim();
+        target.memo = (document.getElementById('gwedit-memo')?.value || '').trim();
+        target.image = gwishEditDraftImage || '';
+        target.address = document.getElementById('gwedit-addr')?.value || '';
+        target.lat = rawLat ? Number(rawLat) : null;
+        target.lng = rawLng ? Number(rawLng) : null;
+
+        saveState();
+        closeModal('gourmet-wish-edit-modal');
+        renderGourmet();
+        showToast('가고 싶은 곳 정보가 수정되었습니다!');
+      };
+
+      window.deleteGourmetWishFromEditModal = function () {
+        const id = document.getElementById('gwedit-id')?.value;
+        if (!id) return;
+        closeModal('gourmet-wish-edit-modal');
+        deleteGourmetWish(id);
+      };
+
+      // 5) [레시피·홈카페] 4열 세로형 카드 + 카드 내 원클릭 사진 추가 렌더링 교체
+      window.renderGourmetRecipesTab = function (container) {
+        ensureGourmetPortraitStylesAndModal();
+        const g = ensureGourmetState();
+        const recipes = g.recipes || [];
+
+        const cardsHTML = recipes.length > 0
+          ? `<div class="${FOUR_COL_PORTRAIT_GRID}">
+              ${recipes.map(rc => {
+                const hasImg = Boolean(rc.image);
+                const icon = RECIPE_KIND_ICONS[rc.kind] || '🍳';
+                return `
+                  <article onclick="openGourmetRecipeModal('${escapeHtml(rc.id)}')"
+                           class="cozy-card rounded-2xl overflow-hidden grm-portrait-card cursor-pointer hover:shadow-md transition-all group">
+                    <div class="flex flex-col flex-1">
+                      <!-- 상단 분류 · 소요시간 바 -->
+                      <div class="px-3.5 py-2 flex items-center justify-between gap-1.5"
+                           style="background-color: color-mix(in srgb, var(--accent-soft) 55%, var(--paper-card)); border-bottom: 1px solid var(--line-subtle);">
+                        <span class="px-2 py-0.5 rounded-full text-[10.5px] font-bold accent-btn truncate">${escapeHtml(rc.kind || '레시피')}</span>
+                        <span class="text-[10.5px] font-bold shrink-0" style="color: var(--ink-mid);">
+                          ${[rc.timeText ? `⏱ ${rc.timeText}` : '', rc.difficulty || ''].filter(Boolean).map(escapeHtml).join(' · ')}
+                        </span>
+                      </div>
+
+                      <!-- 세로형 완성 사진 영역 -->
+                      <div class="grm-portrait-photo-box" style="background-color: var(--surface-sub);">
+                        ${hasImg ? `
+                          <img src="${rc.image}" alt="${escapeHtml(rc.title)}" class="group-hover:scale-[1.03] transition-transform duration-300" />
+                          <div class="absolute bottom-2 right-2 flex items-center gap-1" onclick="event.stopPropagation()">
+                            <button type="button" onclick="openLightbox(this.closest('.grm-portrait-photo-box')?.querySelector('img')?.src)"
+                                    class="px-2 py-1 rounded-lg bg-black/55 text-white text-[10px] font-bold backdrop-blur-sm hover:bg-black/75">🔍 확대</button>
+                            <label class="px-2 py-1 rounded-lg bg-black/55 text-white text-[10px] font-bold backdrop-blur-sm hover:bg-black/75 cursor-pointer">
+                              📷 변경
+                              <input type="file" accept="image/*" onchange="quickUploadGourmetRecipePhoto('${escapeHtml(rc.id)}', this.files)" class="hidden" />
+                            </label>
+                          </div>
+                        ` : `
+                          <div class="w-full h-full flex flex-col items-center justify-center gap-2 p-4 text-center">
+                            <span class="text-3xl opacity-65 select-none">${icon}</span>
+                            <label onclick="event.stopPropagation()"
+                                   class="px-3 py-1.5 rounded-xl cozy-btn text-[11px] font-bold cursor-pointer shadow-sm">
+                              📷 완성 사진 넣기
+                              <input type="file" accept="image/*" onchange="quickUploadGourmetRecipePhoto('${escapeHtml(rc.id)}', this.files)" class="hidden" />
+                            </label>
+                          </div>
+                        `}
+                      </div>
+
+                      <!-- 레시피 본문 -->
+                      <div class="p-3.5 sm:p-4 flex-1 flex flex-col gap-2.5">
+                        <h4 class="text-sm sm:text-base font-bold leading-snug grm-clamp-2 break-words">${escapeHtml(rc.title)}</h4>
+
+                        ${rc.ingredients ? `
+                          <div class="p-2.5 rounded-xl cozy-sub-card text-xs space-y-0.5">
+                            <span class="text-[10.5px] font-bold block" style="color: var(--ink-mid);">🛒 재료 · 비율</span>
+                            <p class="leading-relaxed grm-clamp-2">${escapeHtml(rc.ingredients)}</p>
+                          </div>
+                        ` : ''}
+
+                        ${rc.steps ? `
+                          <p class="text-xs whitespace-pre-wrap leading-relaxed grm-clamp-4" style="color: var(--ink-mid);">${escapeHtml(rc.steps)}</p>
+                        ` : ''}
+                      </div>
+                    </div>
+
+                    <!-- 하단 푸터 -->
+                    <div class="px-3.5 py-2.5 flex items-center justify-between text-[11px]"
+                         style="border-top: 1px dashed var(--border-soft); background-color: color-mix(in srgb, var(--surface-sub) 45%, var(--paper-card));">
+                      <span class="tabular-nums" style="color: var(--ink-soft);">기록일 ${escapeHtml(rc.updatedAt || '')}</span>
+                      <span class="font-bold group-hover:underline" style="color: var(--accent);">레시피 · 사진 편집 →</span>
+                    </div>
+                  </article>
+                `;
+              }).join('')}
+            </div>`
+          : `<div class="cozy-card rounded-2xl p-10 text-center space-y-3">
+              <p class="text-sm font-bold">등록된 레시피 · 홈카페 노트가 없습니다.</p>
+              <p class="text-xs" style="color: var(--ink-soft);">집에서 해먹고 맛있었던 황금비율 소스나 마음에 들었던 원두 추출 레시피를 적어두세요!</p>
+              <button type="button" onclick="openGourmetRecipeModal()" class="px-4 py-2 rounded-xl cozy-btn accent-btn text-xs font-bold">+ 첫 레시피 작성하기</button>
+            </div>`;
+
+        container.innerHTML = `
+          <div class="max-w-[1440px] mx-auto space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2 px-1">
+              <div>
+                <h3 class="text-sm sm:text-base font-bold">🍳 나만의 자취 레시피 & ☕ 홈카페 원두 노트 (${recipes.length}개)</h3>
+                <p class="text-[11px]" style="color: var(--ink-soft);">매번 검색하지 않도록 내 입맛에 딱 맞았던 계량과 완성 사진을 모아두는 비밀 레시피북입니다.</p>
+              </div>
+              <button type="button" onclick="openGourmetRecipeModal()" class="px-3.5 py-1.5 rounded-xl cozy-btn accent-btn text-xs font-bold">+ 레시피 추가</button>
+            </div>
+            ${cardsHTML}
+          </div>
+        `;
+      };
+
+      if (typeof winState !== 'undefined' && winState.gourmet?.open && typeof renderGourmet === 'function') {
+        renderGourmet();
+      }
+    })();
+
   </script>
 </body>
 </html>
