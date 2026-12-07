@@ -39475,8 +39475,8 @@
       }
     })();
 
-// ==================== [캘린더·알람 패치 v2.1] 시작 메뉴 동기화 버튼 & 일정창 알람 선택 & 카테고리별 색상 분리 ====================
-    (function applyGoogleAppleCalendarCategorySyncPatchV2() {
+// ==================== [캘린더·알람 패치 v3] 양방향 동기화 (다이어리 ↔ 애플·구글 캘린더) & 카테고리별 분리 ====================
+    (function applyGoogleAppleCalendarTwoWaySyncPatchV3() {
       const WORKER_URL = 'https://diary-auth.saebomy961104.workers.dev';
       const GCAL_SCOPE = 'https://www.googleapis.com/auth/calendar';
       const GCAL_REFRESH_KEY = 'cozy_gcal_refresh_token_v2';
@@ -39509,6 +39509,7 @@
       let isSyncRunning = false;
       let syncQueuedAgain = false;
       let calendarListLoadedOnce = false;
+      let lastAutoPullMs = 0;
 
       const knownGcalEventMap = new Map();
       const deletedGcalEventIds = new Set();
@@ -39577,6 +39578,7 @@
       }
 
       function rebuildKnownGcalMap() {
+        knownGcalEventMap.clear();
         (state?.events || []).forEach((ev) => {
           if (ev && ev.id && ev.gcalEventId) {
             knownGcalEventMap.set(String(ev.id), {
@@ -39730,8 +39732,8 @@
                 gcalConfig.autoSync = true;
                 saveGcalConfig();
                 renderStartMenuCalendarSyncCard();
-                showToast('🎨 카테고리별 캘린더·색상 자동 연동을 시작합니다!');
-                syncChangedEventsToGcal(true);
+                showToast('🎨 양방향 캘린더·알람 자동 연동을 시작합니다!');
+                syncTwoWayWithGcal(true, true);
               } else {
                 showToast('캘린더 인증 응답 오류: ' + (data?.error || '확인 필요'));
               }
@@ -39745,7 +39747,7 @@
       };
 
       window.disconnectGoogleCalendarSync = async function () {
-        if (!window.confirm('카테고리별 캘린더·알람 자동 연동을 해제할까요?\n(이미 캘린더에 등록된 일정은 유지됩니다.)')) return;
+        if (!window.confirm('캘린더·알람 양방향 연동을 해제할까요?\n(이미 등록된 일정은 그대로 유지됩니다.)')) return;
         cacheAccessToken('', 0);
         calendarListLoadedOnce = false;
         await saveRefreshTokenEverywhere('', true);
@@ -39882,7 +39884,7 @@
         return stateMutated;
       }
 
-      // ---------------- 3. 날짜·시간·알람 Google Calendar 이벤트 변환 ----------------
+      // ---------------- 3. 날짜·시간·알람 양방향 포맷 변환 ----------------
       function pad2(n) { return String(n).padStart(2, '0'); }
 
       function addDaysLocal(ymd, deltaDays) {
@@ -39962,6 +39964,70 @@
         return body;
       }
 
+      // Google/Apple Calendar 일정 -> 다이어리 일정 객체로 변환
+      function parseRemoteGcalEventToDiary(item, catId, calId) {
+        if (!item || !item.id || item.status === 'cancelled' || !item.start) return null;
+
+        const title = String(item.summary || '').trim() || '일정';
+        let date = '';
+        let endDate = '';
+        let startTime = '';
+        let endTime = '';
+
+        if (item.start.dateTime) {
+          const sd = new Date(item.start.dateTime);
+          if (Number.isNaN(sd.getTime())) return null;
+          date = `${sd.getFullYear()}-${pad2(sd.getMonth() + 1)}-${pad2(sd.getDate())}`;
+          startTime = `${pad2(sd.getHours())}:${pad2(sd.getMinutes())}`;
+
+          if (item.end?.dateTime) {
+            const ed = new Date(item.end.dateTime);
+            if (!Number.isNaN(ed.getTime())) {
+              const eYmd = `${ed.getFullYear()}-${pad2(ed.getMonth() + 1)}-${pad2(ed.getDate())}`;
+              const eHm = `${pad2(ed.getHours())}:${pad2(ed.getMinutes())}`;
+              if (eYmd > date) endDate = eYmd;
+              if (eYmd > date || eHm !== startTime) endTime = eHm;
+            }
+          }
+        } else if (item.start.date) {
+          date = String(item.start.date).slice(0, 10);
+          if (item.end?.date) {
+            const inclusiveEnd = addDaysLocal(String(item.end.date).slice(0, 10), -1);
+            if (inclusiveEnd > date) endDate = inclusiveEnd;
+          }
+        } else {
+          return null;
+        }
+
+        const repeatYearly = Array.isArray(item.recurrence)
+          && item.recurrence.some(r => /FREQ=YEARLY/i.test(String(r)));
+
+        let alarmMinutes = -1;
+        if (item.reminders) {
+          if (Array.isArray(item.reminders.overrides) && item.reminders.overrides.length > 0) {
+            alarmMinutes = Number(item.reminders.overrides[0].minutes);
+          } else if (item.reminders.useDefault && startTime) {
+            alarmMinutes = gcalConfig.defaultTimedAlarm ?? 0;
+          }
+        }
+
+        const parsed = {
+          title,
+          date,
+          endDate: endDate || '',
+          startTime,
+          endTime,
+          categoryId: catId,
+          repeatYearly,
+          alarmMinutes,
+          gcalCalendarId: calId,
+          gcalEventId: String(item.id)
+        };
+        parsed.gcalSyncedHash = computeEventSyncHash(parsed, calId);
+        return parsed;
+      }
+
+      // ---------------- 4. 양방향 동기화 엔진 (Push -> Pull) ----------------
       async function deleteSingleEventFromGcal(calId, gcalEventId) {
         if (!gcalEventId) return;
         const targetCal = calId || 'primary';
@@ -40031,7 +40097,93 @@
         return false;
       }
 
-      async function syncChangedEventsToGcal(isManualSync = false) {
+      // 애플·구글 캘린더에 새로 추가/수정/삭제된 일정들을 다이어리로 가져오기 (Pull)
+      async function pullRemoteEventsFromGcal() {
+        const categories = Array.isArray(state?.categories) ? state.categories : [];
+        if (!Array.isArray(state?.events)) state.events = [];
+
+        let pulledAddCount = 0;
+        let pulledUpdateCount = 0;
+        let pulledDeleteCount = 0;
+        const seenCalIds = new Set();
+
+        for (const cat of categories) {
+          const calId = cat?.gcalCalendarId;
+          if (!calId || seenCalIds.has(calId)) continue;
+          seenCalIds.add(calId);
+
+          const res = await gcalFetch(
+            `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calId)}/events?maxResults=2500&singleEvents=false`
+          );
+          if (!res || !res.ok) continue;
+
+          const data = await res.json();
+          const remoteItems = Array.isArray(data?.items) ? data.items : [];
+          const activeRemoteIdSet = new Set();
+
+          for (const item of remoteItems) {
+            if (!item || !item.id || item.status === 'cancelled') continue;
+            activeRemoteIdSet.add(String(item.id));
+
+            const parsed = parseRemoteGcalEventToDiary(item, cat.id, calId);
+            if (!parsed) continue;
+
+            const existing = state.events.find(e => String(e.gcalEventId || '') === String(item.id));
+            if (existing) {
+              const curLocalHash = computeEventSyncHash(existing, existing.gcalCalendarId || calId);
+              if (curLocalHash !== parsed.gcalSyncedHash) {
+                existing.title = parsed.title;
+                existing.date = parsed.date;
+                if (parsed.endDate) existing.endDate = parsed.endDate;
+                else delete existing.endDate;
+                existing.startTime = parsed.startTime;
+                existing.endTime = parsed.endTime;
+                existing.categoryId = cat.id;
+                existing.repeatYearly = parsed.repeatYearly;
+                existing.alarmMinutes = parsed.alarmMinutes;
+                existing.gcalCalendarId = calId;
+                existing.gcalSyncedHash = parsed.gcalSyncedHash;
+                knownGcalEventMap.set(String(existing.id), { calId, eventId: String(item.id) });
+                pulledUpdateCount++;
+              }
+            } else {
+              const newEv = {
+                id: 'ev_gcal_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+                title: parsed.title,
+                date: parsed.date,
+                ...(parsed.endDate ? { endDate: parsed.endDate } : {}),
+                startTime: parsed.startTime,
+                endTime: parsed.endTime,
+                categoryId: cat.id,
+                repeatYearly: parsed.repeatYearly,
+                alarmMinutes: parsed.alarmMinutes,
+                gcalCalendarId: calId,
+                gcalEventId: String(item.id),
+                gcalSyncedHash: parsed.gcalSyncedHash
+              };
+              state.events.push(newEv);
+              knownGcalEventMap.set(String(newEv.id), { calId, eventId: String(item.id) });
+              pulledAddCount++;
+            }
+          }
+
+          // 애플·구글 캘린더에서 직접 삭제된 일정은 다이어리에서도 정리
+          const beforeLen = state.events.length;
+          state.events = state.events.filter((ev) => {
+            if (ev.gcalCalendarId === calId && ev.gcalEventId && !activeRemoteIdSet.has(String(ev.gcalEventId))) {
+              knownGcalEventMap.delete(String(ev.id));
+              return false;
+            }
+            return true;
+          });
+          pulledDeleteCount += (beforeLen - state.events.length);
+        }
+
+        lastAutoPullMs = Date.now();
+        return { pulledAddCount, pulledUpdateCount, pulledDeleteCount };
+      }
+
+      async function syncTwoWayWithGcal(isManualSync = false, includePull = true) {
         if (!isGcalConnected()) {
           if (isManualSync) showToast('먼저 시작 메뉴에서 [캘린더 연결]을 눌러 계정을 연결해 주세요.');
           return;
@@ -40046,10 +40198,12 @@
         isSyncRunning = true;
         renderStartMenuCalendarSyncCard();
         try {
-          if (isManualSync) showToast('📅 카테고리별 캘린더·색상 및 일정을 동기화하고 있습니다...');
+          if (isManualSync) showToast('🔄 다이어리 ↔ 애플·구글 캘린더 양방향 동기화 중...');
 
+          // 1) 카테고리 달력·색상 동기화
           const catMutated = await syncDiaryCategoriesToGcal();
 
+          // 2) 다이어리에서 삭제된 일정 캘린더에서도 삭제
           const currentEvents = Array.isArray(state?.events) ? state.events : [];
           const currentIdSet = new Set(currentEvents.map(e => String(e.id)));
 
@@ -40060,26 +40214,44 @@
             }
           }
 
-          let updatedEventsCount = 0;
+          // 3) 다이어리에서 추가/수정된 일정 캘린더로 업로드 (Push)
+          let pushedCount = 0;
           for (const ev of currentEvents) {
             const targetCalId = resolveTargetCalendarIdForEvent(ev);
-            const needSync =
+            const needPush =
               !ev.gcalEventId ||
               (ev.gcalCalendarId || 'primary') !== targetCalId ||
               ev.gcalSyncedHash !== computeEventSyncHash(ev, targetCalId);
 
-            if (!needSync) continue;
+            if (!needPush) continue;
             const ok = await upsertSingleEventToGcal(ev);
-            if (ok) updatedEventsCount++;
-            if (isManualSync) await new Promise(r => setTimeout(r, 65));
+            if (ok) pushedCount++;
+            if (isManualSync) await new Promise(r => setTimeout(r, 55));
           }
 
-          if (catMutated || updatedEventsCount > 0) {
+          // 4) 애플·구글 캘린더의 변경사항 다이어리로 가져오기 (Pull)
+          let pulled = { pulledAddCount: 0, pulledUpdateCount: 0, pulledDeleteCount: 0 };
+          if (includePull) {
+            pulled = await pullRemoteEventsFromGcal();
+          }
+
+          const totalPulled = pulled.pulledAddCount + pulled.pulledUpdateCount + pulled.pulledDeleteCount;
+
+          if (catMutated || pushedCount > 0 || totalPulled > 0) {
             isInternalSyncSave = true;
+            window.__skipTrashCapture = true;
             try {
               if (typeof window.saveState === 'function') window.saveState();
             } finally {
+              window.__skipTrashCapture = false;
               isInternalSyncSave = false;
+            }
+
+            if (totalPulled > 0) {
+              if (typeof winState !== 'undefined' && winState.diary?.open && typeof renderDiary === 'function') {
+                renderDiary();
+              }
+              if (typeof renderDesktopWidgets === 'function') renderDesktopWidgets();
             }
             if (typeof renderEventModalList === 'function' && !document.getElementById('event-modal')?.classList.contains('hidden')) {
               renderEventModalList();
@@ -40087,35 +40259,47 @@
           }
 
           if (isManualSync) {
-            showToast(updatedEventsCount > 0 || catMutated
-              ? `☁️ 카테고리별 달력과 일정 ${updatedEventsCount}건 동기화 완료!`
-              : '이미 모든 카테고리 달력과 일정이 최신 상태입니다.');
+            const msgs = [];
+            if (pushedCount > 0) msgs.push(`보냄 ${pushedCount}건`);
+            if (pulled.pulledAddCount > 0) msgs.push(`가져옴 ${pulled.pulledAddCount}건`);
+            if (pulled.pulledUpdateCount > 0) msgs.push(`수정반영 ${pulled.pulledUpdateCount}건`);
+            if (pulled.pulledDeleteCount > 0) msgs.push(`삭제반영 ${pulled.pulledDeleteCount}건`);
+            showToast(msgs.length > 0
+              ? `☁️ 양방향 동기화 완료! (${msgs.join(' · ')})`
+              : '이미 양쪽 캘린더가 최신 상태입니다.');
+          } else if (pulled.pulledAddCount > 0) {
+            showToast(`📅 캘린더에서 새 일정 ${pulled.pulledAddCount}건을 불러왔습니다!`);
           }
         } finally {
           isSyncRunning = false;
           renderStartMenuCalendarSyncCard();
           if (syncQueuedAgain) {
             syncQueuedAgain = false;
-            scheduleGcalSync();
+            scheduleGcalPush();
           }
         }
       }
 
       window.syncAllDiaryEventsToCalendarNow = function () {
-        syncChangedEventsToGcal(true);
+        syncTwoWayWithGcal(true, true);
       };
 
-      function scheduleGcalSync() {
+      function scheduleGcalPush() {
         if (!isGcalConnected() || !gcalConfig.autoSync) return;
         clearTimeout(syncDebounceTimer);
         syncDebounceTimer = setTimeout(() => {
-          syncChangedEventsToGcal(false);
+          syncTwoWayWithGcal(false, false);
         }, 450);
       }
 
-      // ---------------- 4. 시작 메뉴(#start-menu-popover) 동기화 카드 & 일정 모달(#event-modal) 알람 선택 ----------------
+      function triggerAutoPullIfDue() {
+        if (!isGcalConnected() || !gcalConfig.autoSync || isSyncRunning) return;
+        if (Date.now() - lastAutoPullMs < 25000) return; // 25초 이내 중복 요청 방지
+        syncTwoWayWithGcal(false, true);
+      }
+
+      // ---------------- 5. 시작 메뉴 동기화 카드 & 일정 모달 알람 선택 ----------------
       function renderStartMenuCalendarSyncCard() {
-        // 일정 모달 내부에 남아있던 구버전 동기화 바 제거
         document.getElementById('gcal-modal-status-bar')?.remove();
 
         const startPopover = document.getElementById('start-menu-popover');
@@ -40143,7 +40327,7 @@
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-1.5 min-w-0">
                 <span class="w-2 h-2 rounded-full ${isSyncRunning ? 'bg-amber-500' : 'bg-emerald-500'} shrink-0"></span>
-                <span class="text-xs font-bold truncate">📅 캘린더 동기화 ON</span>
+                <span class="text-xs font-bold truncate">📅 양방향 캘린더 ON</span>
               </div>
               <button type="button"
                       onclick="event.stopPropagation(); syncAllDiaryEventsToCalendarNow();"
@@ -40170,7 +40354,7 @@
           box.innerHTML = `
             <div class="min-w-0">
               <p class="text-xs font-bold truncate">📅 캘린더 · 알람 연동</p>
-              <p class="text-[10px] truncate" style="color: var(--ink-soft);">애플·구글 카테고리별 동기화</p>
+              <p class="text-[10px] truncate" style="color: var(--ink-soft);">애플·구글 양방향 동기화</p>
             </div>
             <button type="button"
                     onclick="event.stopPropagation(); connectGoogleCalendarSync();"
@@ -40261,7 +40445,7 @@
         });
       }
 
-      // ---------------- 5. 시작 메뉴 및 기존 다이어리 일정·카테고리 함수 후킹 ----------------
+      // ---------------- 6. 기존 다이어리·시작 메뉴 함수 후킹 ----------------
       ['toggleStartMenu', 'renderDesktopIcons'].forEach((fnName) => {
         const orig = window[fnName];
         if (typeof orig === 'function' && !orig.__gcalStartMenuHooked) {
@@ -40275,7 +40459,7 @@
       });
 
       const origDeleteCategory = window.deleteCategory;
-      if (typeof origDeleteCategory === 'function' && !origDeleteCategory.__gcalV2Hooked) {
+      if (typeof origDeleteCategory === 'function' && !origDeleteCategory.__gcalV3Hooked) {
         window.deleteCategory = function (id) {
           const targetCat = (state?.categories || []).find(c => c.id === id);
           if ((state?.categories || []).length > 1 && targetCat?.gcalCalendarId) {
@@ -40283,11 +40467,11 @@
           }
           return origDeleteCategory.apply(this, arguments);
         };
-        window.deleteCategory.__gcalV2Hooked = true;
+        window.deleteCategory.__gcalV3Hooked = true;
       }
 
       const origOpenEventModal = window.openEventModal;
-      if (typeof origOpenEventModal === 'function' && !origOpenEventModal.__gcalV2Hooked) {
+      if (typeof origOpenEventModal === 'function' && !origOpenEventModal.__gcalV3Hooked) {
         window.openEventModal = function () {
           currentEditingEventId = '';
           userManuallyTouchedAlarm = false;
@@ -40297,11 +40481,11 @@
           decorateEventModalListBadges();
           return ret;
         };
-        window.openEventModal.__gcalV2Hooked = true;
+        window.openEventModal.__gcalV3Hooked = true;
       }
 
       const origResetEventForm = window.resetEventFormMode;
-      if (typeof origResetEventForm === 'function' && !origResetEventForm.__gcalV2Hooked) {
+      if (typeof origResetEventForm === 'function' && !origResetEventForm.__gcalV3Hooked) {
         window.resetEventFormMode = function () {
           currentEditingEventId = '';
           userManuallyTouchedAlarm = false;
@@ -40311,11 +40495,11 @@
           if (alarmSel) alarmSel.value = '-1';
           return ret;
         };
-        window.resetEventFormMode.__gcalV2Hooked = true;
+        window.resetEventFormMode.__gcalV3Hooked = true;
       }
 
       const origStartEdit = window.startEditEventItem;
-      if (typeof origStartEdit === 'function' && !origStartEdit.__gcalV2Hooked) {
+      if (typeof origStartEdit === 'function' && !origStartEdit.__gcalV3Hooked) {
         window.startEditEventItem = function (evId) {
           const ret = origStartEdit.apply(this, arguments);
           currentEditingEventId = String(evId || '');
@@ -40334,21 +40518,21 @@
           }
           return ret;
         };
-        window.startEditEventItem.__gcalV2Hooked = true;
+        window.startEditEventItem.__gcalV3Hooked = true;
       }
 
       const origRenderEventModalList = window.renderEventModalList;
-      if (typeof origRenderEventModalList === 'function' && !origRenderEventModalList.__gcalV2Hooked) {
+      if (typeof origRenderEventModalList === 'function' && !origRenderEventModalList.__gcalV3Hooked) {
         window.renderEventModalList = function () {
           const ret = origRenderEventModalList.apply(this, arguments);
           decorateEventModalListBadges();
           return ret;
         };
-        window.renderEventModalList.__gcalV2Hooked = true;
+        window.renderEventModalList.__gcalV3Hooked = true;
       }
 
       const origSaveNewEvent = window.saveNewEvent;
-      if (typeof origSaveNewEvent === 'function' && !origSaveNewEvent.__gcalV2Hooked) {
+      if (typeof origSaveNewEvent === 'function' && !origSaveNewEvent.__gcalV3Hooked) {
         window.saveNewEvent = function () {
           const alarmVal = document.getElementById('event-alarm-select')?.value;
           const endDateVal = document.getElementById('event-end-date-input')?.value || '';
@@ -40362,11 +40546,11 @@
           pendingAlarmCapture = null;
           return ret;
         };
-        window.saveNewEvent.__gcalV2Hooked = true;
+        window.saveNewEvent.__gcalV3Hooked = true;
       }
 
       const origSaveState = window.saveState;
-      if (typeof origSaveState === 'function' && !origSaveState.__gcalV2Hooked) {
+      if (typeof origSaveState === 'function' && !origSaveState.__gcalV3Hooked) {
         window.saveState = function () {
           if (pendingAlarmCapture && Array.isArray(state?.events)) {
             const { editId, alarmVal, endDateVal, beforeIds } = pendingAlarmCapture;
@@ -40390,23 +40574,23 @@
 
           const ret = origSaveState.apply(this, arguments);
           if (!isInternalSyncSave && !window.__skipTrashCapture) {
-            scheduleGcalSync();
+            scheduleGcalPush();
           }
           return ret;
         };
-        window.saveState.__gcalV2Hooked = true;
+        window.saveState.__gcalV3Hooked = true;
       }
 
       ['clearAllRecordsKeepThemeAndProfile', 'importFullDiaryBackupFile'].forEach((fnName) => {
         const orig = window[fnName];
-        if (typeof orig === 'function' && !orig.__gcalV2ResetHooked) {
+        if (typeof orig === 'function' && !orig.__gcalV3ResetHooked) {
           window[fnName] = function () {
             knownGcalEventMap.clear();
             const ret = orig.apply(this, arguments);
             rebuildKnownGcalMap();
             return ret;
           };
-          window[fnName].__gcalV2ResetHooked = true;
+          window[fnName].__gcalV3ResetHooked = true;
         }
       });
 
@@ -40423,6 +40607,7 @@
                 gcalRefreshToken = cloudRt;
                 try { localStorage.setItem(GCAL_REFRESH_KEY, cloudRt); } catch (e) {}
                 renderStartMenuCalendarSyncCard();
+                triggerAutoPullIfDue();
               } else if (!cloudRt && gcalRefreshToken) {
                 saveRefreshTokenEverywhere(gcalRefreshToken, true);
               }
@@ -40430,17 +40615,28 @@
         });
       }
 
-      function bootGcalCategorySyncV2() {
+      // 화면 복귀 시 및 주기적 자동 가져오기
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          triggerAutoPullIfDue();
+        }
+      });
+
+      function bootGcalTwoWaySyncV3() {
         rebuildKnownGcalMap();
         renderStartMenuCalendarSyncCard();
         injectCalendarAlarmUIIntoModal();
         setTimeout(bindFirebaseGcalTokenSync, 900);
+        setTimeout(() => triggerAutoPullIfDue(), 1800);
+        setInterval(() => {
+          if (document.visibilityState === 'visible') triggerAutoPullIfDue();
+        }, 5 * 60 * 1000);
       }
 
       if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', bootGcalCategorySyncV2);
+        document.addEventListener('DOMContentLoaded', bootGcalTwoWaySyncV3);
       } else {
-        bootGcalCategorySyncV2();
+        bootGcalTwoWaySyncV3();
       }
     })();
 
