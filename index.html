@@ -41953,6 +41953,214 @@
       }
     })();
 
+// ==================== [전체 초기화 통합 패치] 설정 '예시 기록 비우기' 실행 시 모든 다이어리 기록 + 연동 캘린더 일정 일괄 삭제 ====================
+    (function applyUnifiedFullResetWithCalendarPatch() {
+      const WORKER_URL = 'https://diary-auth.saebomy961104.workers.dev';
+      const GCAL_REFRESH_KEY = 'cozy_gcal_refresh_token_v2';
+      const GCAL_ACCESS_CACHE_KEY = 'cozy_gcal_access_cache_v2';
+
+      // 다이어리 설정/테마/프로필/카테고리 틀만 남기고 기록 데이터는 모두 비우기 위한 보존 키 목록
+      const KEEP_STATE_KEYS = new Set([
+        'categories', 'theme', 'themeConfig', 'font', 'fontConfig', 'customFont',
+        'profile', 'userProfile', 'settings', 'desktopIcons', 'widgetConfig',
+        'holidayConfig', 'budgetCategories', 'paymentMethods', 'cards', 'wallets'
+      ]);
+
+      async function getValidTokenForReset() {
+        try {
+          const cached = JSON.parse(sessionStorage.getItem(GCAL_ACCESS_CACHE_KEY) || 'null');
+          if (cached?.token && Date.now() < Number(cached.expiresAt || 0) - 60000) {
+            return cached.token;
+          }
+        } catch (e) {}
+
+        const rt = localStorage.getItem(GCAL_REFRESH_KEY) || '';
+        if (!rt) return '';
+
+        try {
+          const res = await fetch(`${WORKER_URL}/refresh`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refresh_token: rt })
+          });
+          const data = await res.json();
+          if (data?.access_token) {
+            const exp = Date.now() + Math.max(120, Number(data.expires_in || 3599) - 60) * 1000;
+            sessionStorage.setItem(GCAL_ACCESS_CACHE_KEY, JSON.stringify({ token: data.access_token, expiresAt: exp }));
+            return data.access_token;
+          }
+        } catch (e) {}
+        return '';
+      }
+
+      // 달력 자체는 유지(아이폰 표시설정 보존)하고 내부 일정만 전부 삭제
+      async function clearAllEventsInsideDiaryCalendars(calIds, catNames) {
+        const token = await getValidTokenForReset();
+        if (!token) return;
+
+        try {
+          const targetCalIdSet = new Set(calIds.filter(id => id && id !== 'primary'));
+
+          const listRes = await fetch('https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=owner', {
+            headers: { Authorization: `Bearer ${token}` }
+          });
+
+          if (listRes.ok) {
+            const listData = await listRes.json();
+            (listData?.items || []).forEach((cal) => {
+              if (!cal || cal.primary) return;
+              const desc = String(cal.description || '');
+              const summary = String(cal.summary || '').trim();
+              if (
+                desc.includes('[pixel-diary-cat:') ||
+                desc.includes('픽셀 다이어리') ||
+                catNames.has(summary)
+              ) {
+                targetCalIdSet.add(cal.id);
+              }
+            });
+          }
+
+          for (const calId of targetCalIdSet) {
+            const evRes = await fetch(
+              `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calId)}/events?maxResults=2500&singleEvents=false`,
+              { headers: { Authorization: `Bearer ${token}` } }
+            );
+            if (!evRes.ok) continue;
+
+            const evData = await evRes.json();
+            const items = Array.isArray(evData?.items) ? evData.items : [];
+
+            // 병렬 처리로 빠르게 일정 비우기
+            const activeItems = items.filter(it => it && it.id && it.status !== 'cancelled');
+            for (let i = 0; i < activeItems.length; i += 8) {
+              const chunk = activeItems.slice(i, i + 8);
+              await Promise.all(chunk.map(it =>
+                fetch(
+                  `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calId)}/events/${encodeURIComponent(it.id)}`,
+                  { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } }
+                ).catch(() => {})
+              ));
+            }
+          }
+        } catch (e) {
+          console.error('[Unified Reset Calendar Clear Error]', e);
+        }
+      }
+
+      // state 내부의 모든 작성 기록(배열·일기 맵·휴지통 등) 완전 정리
+      function wipeAllDiaryRecordsInState() {
+        if (typeof state === 'undefined' || !state) return;
+
+        Object.keys(state).forEach((key) => {
+          if (KEEP_STATE_KEYS.has(key)) return;
+          const val = state[key];
+
+          if (Array.isArray(val)) {
+            state[key] = [];
+          } else if (val && typeof val === 'object') {
+            // 날짜별 데일리 일기/기록 객체(예: entries, diaries, dailyLogs, trash 등) 비우기
+            if (/diary|diaries|entry|entries|daily|note|memo|log|record|trash|check|habit|todo|finance|budget|ledger|gourmet|recipe|wish/i.test(key)) {
+              state[key] = {};
+            }
+          }
+        });
+
+        // 결제수단/지갑 잔액이 기록되어 있다면 초기값 0으로 리셋
+        ['wallets', 'paymentMethods', 'accounts'].forEach((k) => {
+          if (Array.isArray(state[k])) {
+            state[k].forEach((item) => {
+              if (item && typeof item === 'object' && 'balance' in item) item.balance = 0;
+            });
+          }
+        });
+
+        // 휴지통 별도 스토리지/전역 변수까지 비우기
+        try {
+          Object.keys(localStorage).forEach((lk) => {
+            if (/trash/i.test(lk)) localStorage.removeItem(lk);
+          });
+        } catch (e) {}
+      }
+
+      function refreshAllViews() {
+        [
+          'renderAll', 'renderDiary', 'renderDesktopWidgets', 'renderEventModalList',
+          'renderBudget', 'renderFinance', 'renderAccount', 'renderLedger',
+          'renderGourmet', 'renderRecipes', 'renderMemos', 'renderWishlist',
+          'renderTrash', 'updateTrashCount'
+        ].forEach((fn) => {
+          if (typeof window[fn] === 'function') {
+            try { window[fn](); } catch (e) {}
+          }
+        });
+      }
+
+      const origClearAll = window.clearAllRecordsKeepThemeAndProfile;
+      if (typeof origClearAll === 'function' && !origClearAll.__unifiedFullResetHooked) {
+        window.clearAllRecordsKeepThemeAndProfile = async function () {
+          // 비우기 전 연동된 카테고리 달력 정보 백업
+          const calIds = (state?.categories || []).map(c => c?.gcalCalendarId).filter(Boolean);
+          const catNames = new Set((state?.categories || []).map(c => String(c?.name || '').trim()).filter(Boolean));
+          const beforeEventsRef = state?.events;
+
+          window.__skipTrashCapture = true;
+          let ret;
+          try {
+            // 1) 기존 다이어리 초기화 함수 실행 (내부 confirm 팝업 포함)
+            ret = origClearAll.apply(this, arguments);
+          } finally {
+            window.__skipTrashCapture = false;
+          }
+
+          // 사용자가 기존 confirm 창에서 [취소]를 눌렀다면 중단
+          const wasCancelled = (ret === false) || (beforeEventsRef && state?.events === beforeEventsRef && beforeEventsRef.length > 0);
+          if (wasCancelled) return ret;
+
+          // 2) 혹시 남아있는 모든 탭의 작성 기록 + 휴지통까지 완전히 비우기
+          window.__skipTrashCapture = true;
+          try {
+            wipeAllDiaryRecordsInState();
+            if (typeof saveState === 'function') saveState();
+          } finally {
+            window.__skipTrashCapture = false;
+          }
+          refreshAllViews();
+
+          // 3) 양방향 캘린더가 연결되어 있다면 구글·애플 캘린더 일정도 즉시 전부 삭제
+          if (localStorage.getItem(GCAL_REFRESH_KEY)) {
+            if (typeof showToast === 'function') {
+              showToast('🧹 다이어리 모든 기록과 연동된 캘린더 일정을 모두 비우는 중입니다...');
+            }
+            await clearAllEventsInsideDiaryCalendars(calIds, catNames);
+
+            // 캘린더 비우기 직후 혹시 모를 재유입 방지 및 공휴일만 깔끔하게 복구
+            window.__skipTrashCapture = true;
+            try {
+              if (Array.isArray(state?.events)) {
+                state.events = state.events.filter(ev => ev && ev.isAutoHoliday);
+                state.events.forEach((ev) => {
+                  delete ev.gcalEventId;
+                  delete ev.gcalSyncedHash;
+                });
+              }
+              if (typeof saveState === 'function') saveState();
+            } finally {
+              window.__skipTrashCapture = false;
+            }
+            refreshAllViews();
+
+            if (typeof showToast === 'function') {
+              showToast('✨ 다이어리의 모든 기록과 연동 캘린더 일정이 완전히 초기화되었습니다!');
+            }
+          }
+
+          return ret;
+        };
+        window.clearAllRecordsKeepThemeAndProfile.__unifiedFullResetHooked = true;
+      }
+    })();
+
 
   </script>
 </body>
