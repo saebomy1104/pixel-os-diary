@@ -42200,6 +42200,104 @@
       }
     })();
 
+// ==================== [가계부 UI 패치] 수입·지출 기록 바 숨김 & 카테고리 관리 자리에 작성 버튼 이동 ====================
+    (function applyFinanceWriteBtnMovePatch() {
+      let timer = null;
+
+      function injectStyle() {
+        if (document.getElementById('fin-write-btn-move-style')) return;
+        const st = document.createElement('style');
+        st.id = 'fin-write-btn-move-style';
+        st.textContent = `
+          .fin-hidden-by-move-patch {
+            display: none !important;
+          }
+          .fin-moved-write-btn {
+            font-size: 12px !important;
+            line-height: 1.2 !important;
+            white-space: nowrap !important;
+          }
+        `;
+        document.head.appendChild(st);
+      }
+
+      function getFinanceRoot() {
+        const byId = document.querySelector(
+          '#win-budget, #win-finance, #win-account, #win-ledger, [id*="budget"], [id*="finance"], [id*="ledger"]'
+        );
+        if (byId && byId.offsetParent !== null) return byId;
+
+        const windows = Array.from(document.querySelectorAll('.app-window, [id^="win-"]'));
+        return windows.find(w =>
+          w.offsetParent !== null &&
+          /가계부|고정지출|지출|수입/.test(w.textContent || '')
+        ) || null;
+      }
+
+      function applyMove() {
+        const root = getFinanceRoot();
+        if (!root) return;
+
+        // 1) '수입·지출 기록하기' 상단 바 찾아서 숨김 (모달 기능 유지를 위해 DOM은 유지)
+        const compactBars = Array.from(root.querySelectorAll('.uwrite-compact-bar'));
+        const incomeExpenseBar = compactBars.find(bar => /수입|지출|기록/.test(bar.textContent || ''));
+        if (!incomeExpenseBar) return;
+
+        incomeExpenseBar.classList.add('fin-hidden-by-move-patch');
+        const origWriteBtn = incomeExpenseBar.querySelector('button');
+        if (!origWriteBtn) return;
+
+        // 2) '카테고리 추가·수정·삭제' 관련 버튼 찾아서 숨김
+        const catManageBtns = Array.from(root.querySelectorAll('button')).filter(btn => {
+          if (btn.classList.contains('fin-moved-write-btn')) return false;
+          if (btn.closest('.uwrite-compact-bar, .fin-filter-bar, .fin-pause-bar')) return false;
+          const txt = (btn.textContent || '').replace(/\s+/g, ' ').trim();
+          return /카테고리.*(추가|수정|삭제|관리)|(추가|수정|삭제).*카테고리/.test(txt);
+        });
+
+        if (catManageBtns.length === 0) return;
+
+        catManageBtns.forEach(btn => btn.classList.add('fin-hidden-by-move-patch'));
+
+        // 3) 숨긴 카테고리 관리 버튼 자리에 '✏️ 작성하기' 버튼 배치
+        const anchorBtn = catManageBtns[0];
+        const parent = anchorBtn.parentElement;
+        if (!parent) return;
+
+        let movedBtn = parent.querySelector('.fin-moved-write-btn');
+        if (!movedBtn) {
+          movedBtn = document.createElement('button');
+          movedBtn.type = 'button';
+          movedBtn.className = 'fin-moved-write-btn px-3.5 py-1.5 rounded-xl cozy-btn accent-btn font-bold shrink-0';
+          movedBtn.textContent = '✏️ 작성하기';
+          anchorBtn.insertAdjacentElement('beforebegin', movedBtn);
+        }
+
+        movedBtn.onclick = (e) => {
+          e.stopPropagation();
+          origWriteBtn.click();
+        };
+      }
+
+      function scheduleApply() {
+        clearTimeout(timer);
+        timer = setTimeout(applyMove, 70);
+      }
+
+      function boot() {
+        injectStyle();
+        applyMove();
+        const obs = new MutationObserver(scheduleApply);
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', boot);
+      } else {
+        boot();
+      }
+    })();
+
   </script>
 </body>
 </html>
