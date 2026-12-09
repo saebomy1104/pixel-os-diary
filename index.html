@@ -41971,6 +41971,138 @@
       }
     })();
 
+// ==================== [백업 복원 & 폴라로이드 안정화 패치] 백업 불러오기 시 클라우드 덮어쓰기 방지 · 캘린더 재전송 · 엑박 방지 ====================
+    (function applyBackupRestoreAndPolaroidFixPatch() {
+      let lastValidPolaroidSrcMap = new Map();
+
+      // 1) 백업 데이터 내 옛날 캘린더 연동 흔적 초기화 -> 새 일정으로 인식해 애플·구글 캘린더에 100% 재등록되도록 처리
+      window.forceReExportAllEventsToCalendar = function () {
+        if (typeof state === 'undefined' || !state) return;
+
+        if (Array.isArray(state.events)) {
+          state.events.forEach((ev) => {
+            if (!ev) return;
+            delete ev.gcalEventId;
+            delete ev.gcalSyncedHash;
+          });
+        }
+
+        // 최신 타임스탬프로 강제 저장하여 Firebase의 '빈 데이터'가 백업본을 덮어쓰지 못하게 고정
+        state.updatedAt = Date.now();
+        state.lastModified = Date.now();
+
+        window.__skipTrashCapture = true;
+        try {
+          if (typeof window.saveState === 'function') window.saveState();
+        } finally {
+          window.__skipTrashCapture = false;
+        }
+
+        if (typeof window.renderDiary === 'function') window.renderDiary();
+        if (typeof window.renderDesktopWidgets === 'function') window.renderDesktopWidgets();
+
+        if (typeof window.syncAllDiaryEventsToCalendarNow === 'function') {
+          setTimeout(() => window.syncAllDiaryEventsToCalendarNow(), 350);
+        }
+      };
+
+      // 2) 백업 파일 불러오기 함수 후킹: 복원 완료 즉시 타임스탬프 갱신 & 캘린더 전체 재전송
+      const origImportBackup = window.importFullDiaryBackupFile;
+      if (typeof origImportBackup === 'function' && !origImportBackup.__restoreFixHooked) {
+        window.importFullDiaryBackupFile = function () {
+          const beforeCount = Array.isArray(state?.events) ? state.events.length : -1;
+          const ret = origImportBackup.apply(this, arguments);
+
+          // 파일 읽기(FileReader 비동기) 완료 감지 후 자동 클린 & 재내보내기
+          let checks = 0;
+          const timer = setInterval(() => {
+            checks++;
+            const curEvents = Array.isArray(state?.events) ? state.events : [];
+            const hasOldSyncTag = curEvents.some(e => e && (e.gcalEventId || e.gcalSyncedHash));
+            if (hasOldSyncTag || (curEvents.length > 0 && curEvents.length !== beforeCount)) {
+              clearInterval(timer);
+              window.forceReExportAllEventsToCalendar();
+            } else if (checks >= 25) {
+              clearInterval(timer);
+            }
+          }, 300);
+
+          return ret;
+        };
+        window.importFullDiaryBackupFile.__restoreFixHooked = true;
+      }
+
+      // 3) 시작 메뉴 캘린더 카드에 '📤 전체 다시 내보내기' 복구 버튼 추가 (백업 이미 불러온 상태에서도 즉시 전송 가능)
+      function injectReExportButton() {
+        const box = document.getElementById('start-gcal-sync-box');
+        if (!box) return;
+        const disconnectBtn = box.querySelector('button[onclick*="disconnectGoogleCalendarSync"]');
+        if (!disconnectBtn || box.querySelector('.gcal-force-reexport-btn')) return;
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'gcal-force-reexport-btn font-bold hover:underline';
+        btn.style.color = 'var(--accent, #d9826c)';
+        btn.textContent = '📤 전체 재전송';
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          window.forceReExportAllEventsToCalendar();
+        };
+        disconnectBtn.insertAdjacentElement('beforebegin', btn);
+      }
+
+      // 4) 바탕화면 폴라로이드 이미지 엑박(깜빡임) 방지 가드
+      function guardPolaroidImages() {
+        const imgs = document.querySelectorAll(
+          '#desktop-root img, .polaroid img, [id*="polaroid"] img, [class*="polaroid"] img'
+        );
+
+        imgs.forEach((img, idx) => {
+          const key = img.id || img.closest('[id]')?.id || ` desktop_img_${idx}`;
+          const src = (img.getAttribute('src') || '').trim();
+
+          // 정상 이미지 주소 기억
+          if (src && src !== 'undefined' && src !== 'null' && !src.endsWith('/null') && !src.endsWith('/undefined')) {
+            if (src.startsWith('data:image/') || src.startsWith('http') || src.startsWith('blob:')) {
+              lastValidPolaroidSrcMap.set(key, src);
+            }
+          } else {
+            // 재렌더링 중 빈 값이나 잘못된 값으로 바뀌면 직전 정상 이미지 즉시 복원
+            const cachedSrc = lastValidPolaroidSrcMap.get(key);
+            if (cachedSrc) {
+              img.setAttribute('src', cachedSrc);
+            }
+          }
+
+          if (!img.dataset.polaroidErrHooked) {
+            img.dataset.polaroidErrHooked = '1';
+            img.addEventListener('error', () => {
+              const cur = (img.getAttribute('src') || '').trim();
+              const cachedSrc = lastValidPolaroidSrcMap.get(key);
+              if (cachedSrc && cur !== cachedSrc) {
+                img.setAttribute('src', cachedSrc);
+              }
+            });
+          }
+        });
+      }
+
+      function boot() {
+        injectReExportButton();
+        guardPolaroidImages();
+        const obs = new MutationObserver(() => {
+          injectReExportButton();
+          guardPolaroidImages();
+        });
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', boot);
+      } else {
+        boot();
+      }
+    })();
 
   </script>
 </body>
