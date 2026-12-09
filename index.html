@@ -41286,6 +41286,598 @@
       }
     })();
 
+    // ==================== [공용 패치] 상단 인라인 작성 폼 -> '작성하기' 버튼 & 모달창 전환 ====================
+    (function applyInlineWriteFormToModalPatch() {
+      const SUBMIT_BTN_RE = /^(저장|등록|추가|작성|기록|입력|완료|save|add)$|(저장|등록|추가|작성하기)$/;
+      let activeModalState = null; // { formBox, placeholder }
+      let scanTimer = null;
+
+      function injectWriteModalStyle() {
+        if (document.getElementById('universal-write-modal-style')) return;
+        const st = document.createElement('style');
+        st.id = 'universal-write-modal-style';
+        st.textContent = `
+          .uwrite-hidden-source {
+            display: none !important;
+          }
+          .uwrite-compact-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 10px 14px;
+            margin-bottom: 12px;
+            border-radius: 14px;
+            background: var(--paper, rgba(255, 255, 255, 0.85));
+            border: 1px solid var(--line-subtle, rgba(0, 0, 0, 0.08));
+          }
+          #universal-write-modal-backdrop {
+            position: fixed;
+            inset: 0;
+            z-index: 99985;
+            background: rgba(0, 0, 0, 0.35);
+            backdrop-filter: blur(2px);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+          }
+          #universal-write-modal-backdrop.hidden {
+            display: none !important;
+          }
+          #universal-write-modal-body > * {
+            margin: 0 !important;
+            box-shadow: none !important;
+            border: none !important;
+            padding: 0 !important;
+            background: transparent !important;
+          }
+          /* 가로로 길게 펼쳐진 입력줄을 모달 안에서 보기 좋게 자동 줄바꿈 */
+          #universal-write-modal-body .flex:not(.items-center.justify-between) {
+            flex-wrap: wrap !important;
+          }
+          #universal-write-modal-body .grid {
+            grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)) !important;
+          }
+        `;
+        document.head.appendChild(st);
+      }
+
+      function ensureWriteModal() {
+        let backdrop = document.getElementById('universal-write-modal-backdrop');
+        if (backdrop) return backdrop;
+
+        backdrop = document.createElement('div');
+        backdrop.id = 'universal-write-modal-backdrop';
+        backdrop.className = 'hidden';
+        backdrop.innerHTML = `
+          <div class="w-full max-w-xl max-h-[86vh] overflow-y-auto rounded-2xl p-5 shadow-2xl cozy-sub-card"
+               style="background: var(--paper, #fff); border: 1px solid var(--line-subtle, #e5e7eb);"
+               onclick="event.stopPropagation()">
+            <div class="flex items-center justify-between mb-3 pb-2.5" style="border-bottom: 1px dashed var(--line-subtle, #e5e7eb);">
+              <h3 id="universal-write-modal-title" class="text-sm font-bold truncate" style="color: var(--ink-main, #222);">✏️ 새로 작성하기</h3>
+              <button type="button" id="universal-write-modal-close"
+                      class="w-7 h-7 rounded-lg cozy-btn text-xs font-bold flex items-center justify-center shrink-0">✕</button>
+            </div>
+            <div id="universal-write-modal-body"></div>
+          </div>
+        `;
+        document.body.appendChild(backdrop);
+
+        backdrop.addEventListener('click', closeWriteModal);
+        document.getElementById('universal-write-modal-close').addEventListener('click', closeWriteModal);
+        document.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape' && activeModalState) closeWriteModal();
+        });
+        return backdrop;
+      }
+
+      function closeWriteModal() {
+        const backdrop = document.getElementById('universal-write-modal-backdrop');
+        if (backdrop) backdrop.classList.add('hidden');
+
+        if (activeModalState) {
+          const { formBox, placeholder } = activeModalState;
+          if (formBox) {
+            formBox.classList.add('uwrite-hidden-source');
+            if (placeholder && placeholder.isConnected) {
+              placeholder.insertAdjacentElement('afterend', formBox);
+            } else {
+              formBox.remove();
+            }
+          }
+          activeModalState = null;
+        }
+      }
+
+      function openWriteModal(formBox, placeholder, titleText) {
+        if (activeModalState) closeWriteModal();
+
+        const backdrop = ensureWriteModal();
+        const titleEl = document.getElementById('universal-write-modal-title');
+        const bodyEl = document.getElementById('universal-write-modal-body');
+
+        titleEl.textContent = titleText || '✏️ 새로 작성하기';
+        bodyEl.innerHTML = '';
+
+        formBox.classList.remove('uwrite-hidden-source');
+        bodyEl.appendChild(formBox);
+        activeModalState = { formBox, placeholder };
+
+        backdrop.classList.remove('hidden');
+
+        const firstInput = formBox.querySelector('input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]), textarea');
+        if (firstInput) setTimeout(() => firstInput.focus(), 60);
+      }
+
+      // 작성 폼 컨테이너 판별
+      function findSubmitButton(box) {
+        const btns = Array.from(box.querySelectorAll('button'));
+        return btns.find((btn) => {
+          if (btn.closest('.uwrite-compact-bar')) return false;
+          const txt = (btn.textContent || '').replace(/\s+/g, ' ').trim();
+          return SUBMIT_BTN_RE.test(txt);
+        }) || null;
+      }
+
+      function extractFormTitle(box) {
+        const heading = box.querySelector('h1, h2, h3, h4, .font-bold');
+        const raw = (heading?.textContent || '').replace(/\s+/g, ' ').trim();
+        if (raw && raw.length <= 45) return raw;
+        return '✏️ 새 항목 작성';
+      }
+
+      function isEligibleWriteFormBox(el) {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.dataset.uwriteWrapped === '1') return false;
+        if (el.classList.contains('uwrite-compact-bar')) return false;
+        if (el.closest('#universal-write-modal-backdrop, #universal-card-edit-backdrop, #start-menu-popover, [id*="modal"]')) {
+          return false;
+        }
+        // 바탕화면 빠른 위젯은 제외하고 앱 창 내부의 작성 폼만 전환
+        if (el.closest('.desktop-widget, [id*="widget"]')) return false;
+
+        // 삭제 버튼이 있는 카드 목록을 통째로 감싸는 큰 컨테이너는 제외
+        if (el.querySelector('button[onclick*="delete"], button[onclick*="Delete"], button[onclick*="remove"], button[onclick*="Remove"]')) {
+          return false;
+        }
+
+        const inputs = el.querySelectorAll(
+          'input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]), textarea, select'
+        );
+        if (inputs.length < 2) return false;
+
+        const submitBtn = findSubmitButton(el);
+        if (!submitBtn) return false;
+
+        const rect = el.getBoundingClientRect();
+        if (rect.height < 40 || rect.height > 440) return false;
+
+        return true;
+      }
+
+      function wrapWriteFormBox(box) {
+        const titleText = extractFormTitle(box);
+        const placeholder = document.createElement('div');
+        placeholder.className = 'uwrite-compact-bar';
+        placeholder.innerHTML = `
+          <span class="text-xs font-bold truncate" style="color: var(--ink-main, #222);">${titleText}</span>
+          <button type="button" class="px-3.5 py-1.5 rounded-xl cozy-btn accent-btn text-xs font-bold shrink-0">
+            ✏️ 작성하기
+          </button>
+        `;
+
+        placeholder.querySelector('button').addEventListener('click', (e) => {
+          e.stopPropagation();
+          openWriteModal(box, placeholder, titleText);
+        });
+
+        // 모달 안에서 저장 버튼 클릭 시 입력값이 비워지면(저장 성공 시) 자동으로 모달 닫기
+        const submitBtn = findSubmitButton(box);
+        if (submitBtn && !submitBtn.dataset.uwriteSaveHooked) {
+          submitBtn.dataset.uwriteSaveHooked = '1';
+          submitBtn.addEventListener('click', () => {
+            const textInputs = Array.from(box.querySelectorAll('input[type="text"], input:not([type]), textarea'));
+            const hadValue = textInputs.some(inp => inp.value.trim().length > 0);
+            setTimeout(() => {
+              if (!activeModalState || activeModalState.formBox !== box) return;
+              const cleared = hadValue && textInputs.every(inp => inp.value.trim().length === 0);
+              if (!activeModalState.placeholder.isConnected || cleared) {
+                closeWriteModal();
+              }
+            }, 220);
+          });
+        }
+
+        box.dataset.uwriteWrapped = '1';
+        box.insertAdjacentElement('beforebegin', placeholder);
+        box.classList.add('uwrite-hidden-source');
+      }
+
+      function scanAndCollapseWriteForms() {
+        // 탭이 통째로 리렌더링되어 기존 모달의 원본 자리가 사라졌다면 모달 자동 닫기
+        if (activeModalState && !activeModalState.placeholder.isConnected) {
+          closeWriteModal();
+        }
+
+        const candidates = document.querySelectorAll(
+          'form, .cozy-sub-card, .cozy-card, [class*="rounded-2xl"], [class*="rounded-xl"]'
+        );
+
+        // 가장 안쪽의 작성 카드부터 감싸기 위해 역순 탐색
+        const list = Array.from(candidates).reverse();
+        list.forEach((el) => {
+          if (el.querySelector('[data-uwrite-wrapped="1"], .uwrite-compact-bar')) return;
+          if (isEligibleWriteFormBox(el)) {
+            wrapWriteFormBox(el);
+          }
+        });
+      }
+
+      function scheduleScan() {
+        clearTimeout(scanTimer);
+        scanTimer = setTimeout(scanAndCollapseWriteForms, 80);
+      }
+
+      function bootPatch() {
+        injectWriteModalStyle();
+        ensureWriteModal();
+        scanAndCollapseWriteForms();
+        const obs = new MutationObserver(scheduleScan);
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bootPatch);
+      } else {
+        bootPatch();
+      }
+    })();
+
+    // ==================== [가계부 패치] 고정지출 일시정지 숨기기 & 수입·지출 유형/카테고리 필터 ====================
+    (function applyFinanceFilterAndPauseHidePatch() {
+      const HIDE_PAUSED_KEY = 'cozy_finance_hide_paused_v1';
+
+      let hidePausedFixed = localStorage.getItem(HIDE_PAUSED_KEY) === '1';
+      let txTypeFilter = 'all'; // 'all' | 'expense' | 'income'
+      let selectedCategories = new Set(); // 빈 Set이면 전체 카테고리
+      let scanTimer = null;
+
+      function injectFinanceFilterStyle() {
+        if (document.getElementById('finance-filter-patch-style')) return;
+        const st = document.createElement('style');
+        st.id = 'finance-filter-patch-style';
+        st.textContent = `
+          .fin-patch-hidden {
+            display: none !important;
+          }
+          .fin-filter-bar {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            padding: 10px 12px;
+            margin-bottom: 10px;
+            border-radius: 14px;
+            background: var(--paper, rgba(255, 255, 255, 0.85));
+            border: 1px solid var(--line-subtle, rgba(0, 0, 0, 0.08));
+          }
+          .fin-filter-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 6px;
+          }
+          .fin-chip-btn {
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 700;
+            cursor: pointer;
+            border: 1px solid var(--line-subtle, rgba(0, 0, 0, 0.1));
+            background: var(--paper, #fff);
+            color: var(--ink-mid, #555);
+            transition: all 0.12s ease;
+          }
+          .fin-chip-btn.active {
+            background: var(--accent, #d9826c);
+            color: #fff;
+            border-color: transparent;
+          }
+          .fin-pause-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 7px 12px;
+            margin-bottom: 8px;
+            border-radius: 12px;
+            background: var(--paper, rgba(255, 255, 255, 0.75));
+            border: 1px dashed var(--line-subtle, rgba(0, 0, 0, 0.12));
+          }
+        `;
+        document.head.appendChild(st);
+      }
+
+      // 가계부 창(컨테이너) 찾기
+      function getFinanceRoot() {
+        const byId = document.querySelector(
+          '#win-budget, #win-finance, #win-account, #win-ledger, [id*="budget"], [id*="finance"], [id*="ledger"]'
+        );
+        if (byId && byId.offsetParent !== null) return byId;
+
+        const windows = Array.from(document.querySelectorAll('.app-window, [id^="win-"]'));
+        return windows.find(w =>
+          w.offsetParent !== null &&
+          /가계부|고정지출|지출|수입/.test(w.textContent || '')
+        ) || null;
+      }
+
+      // ---------------- 1. 고정지출 일시정지 숨기기 ----------------
+      function isPausedFixedItem(el) {
+        if (!el) return false;
+        const txt = (el.textContent || '').replace(/\s+/g, ' ');
+        if (/일시정지|정지중|정지됨|중지됨|paused/i.test(txt)) return true;
+        const btns = Array.from(el.querySelectorAll('button'));
+        if (btns.some(b => /^(재개|다시\s*시작|활성화|켜기)$/.test((b.textContent || '').trim()))) {
+          return true;
+        }
+        return false;
+      }
+
+      function applyFixedExpensePauseFilter(root) {
+        // '고정지출' 제목이나 컨테이너 탐색
+        const headings = Array.from(root.querySelectorAll('h1, h2, h3, h4, p, div, span')).filter(el => {
+          if (el.children.length > 2) return false;
+          const t = (el.textContent || '').trim();
+          return /^📌?\s*고정\s*지출/.test(t) && t.length <= 24;
+        });
+
+        headings.forEach((hd) => {
+          const section = hd.closest('.cozy-sub-card, .cozy-card, section, div[class*="rounded"]') || hd.parentElement;
+          if (!section) return;
+
+          // 섹션 안의 개별 고정지출 아이템 카드 찾기
+          const items = Array.from(section.querySelectorAll('div, li')).filter((el) => {
+            if (el === section || el.classList.contains('fin-pause-bar')) return false;
+            if (el.querySelector('.fin-pause-bar')) return false;
+            const hasBtn = el.querySelector('button[onclick*="delete"], button[onclick*="Delete"], button[onclick*="pause"], button[onclick*="Pause"], button[onclick*="toggle"], button[onclick*="Toggle"]');
+            const hasWon = /원|[0-9,]{3,}/.test(el.textContent || '');
+            return hasBtn && hasWon && el.offsetHeight > 24 && el.offsetHeight < 220;
+          });
+
+          // 중첩된 부모 요소 제거 (가장 안쪽 카드만 유지)
+          const leafItems = items.filter(el => !items.some(other => other !== el && el.contains(other)));
+          if (leafItems.length === 0) return;
+
+          let pausedCount = 0;
+          leafItems.forEach((item) => {
+            const paused = isPausedFixedItem(item);
+            if (paused) {
+              pausedCount++;
+              item.classList.toggle('fin-patch-hidden', hidePausedFixed);
+            } else {
+              item.classList.remove('fin-patch-hidden');
+            }
+          });
+
+          // 토글 바 주입
+          let bar = section.querySelector('.fin-pause-bar');
+          if (!bar) {
+            bar = document.createElement('div');
+            bar.className = 'fin-pause-bar';
+            bar.setAttribute('data-uwrite-wrapped', '1');
+            const firstItemParent = leafItems[0].parentElement;
+            if (firstItemParent && firstItemParent !== section) {
+              firstItemParent.insertAdjacentElement('beforebegin', bar);
+            } else {
+              leafItems[0].insertAdjacentElement('beforebegin', bar);
+            }
+          }
+
+          bar.innerHTML = `
+            <span class="text-[11px] font-bold" style="color: var(--ink-mid);">
+              고정지출 ${leafItems.length}건 ${pausedCount > 0 ? `(일시정지 ${pausedCount}건)` : ''}
+            </span>
+            <button type="button" class="fin-chip-btn ${hidePausedFixed ? 'active' : ''}">
+              ${hidePausedFixed ? `👁️ 일시정지 보기 (${pausedCount})` : `🙈 일시정지 숨기기`}
+            </button>
+          `;
+
+          bar.querySelector('button').onclick = (e) => {
+            e.stopPropagation();
+            hidePausedFixed = !hidePausedFixed;
+            try { localStorage.setItem(HIDE_PAUSED_KEY, hidePausedFixed ? '1' : '0'); } catch (err) {}
+            applyFixedExpensePauseFilter(root);
+          };
+        });
+      }
+
+      // ---------------- 2. 수입·지출 유형 & 카테고리 필터 ----------------
+      function parseTransactionRowInfo(row) {
+        const text = (row.textContent || '').replace(/\s+/g, ' ').trim();
+
+        // 유형 판별 (수입 vs 지출)
+        let type = 'expense';
+        if (/\+\s*[0-9,]+원?/.test(text) || /수입/.test(text)) {
+          type = 'income';
+        } else if (/-\s*[0-9,]+원?/.test(text) || /지출/.test(text)) {
+          type = 'expense';
+        } else {
+          const colored = row.querySelector('[class*="emerald"], [class*="green"], [class*="blue"], [class*="teal"]');
+          if (colored && /[0-9,]+/.test(colored.textContent || '')) type = 'income';
+        }
+
+        // 금액 추출
+        let amount = 0;
+        const amtMatch = text.match(/([+-]?\s*[0-9]{1,3}(?:,[0-9]{3})+|[+-]?\s*\d+)\s*원/);
+        if (amtMatch) {
+          amount = parseInt(amtMatch[1].replace(/[^0-9]/g, ''), 10) || 0;
+        }
+
+        // 카테고리 추출 (배지/태그 요소 우선 탐색)
+        let category = '';
+        const badges = Array.from(row.querySelectorAll('span, div')).filter((el) => {
+          if (el.children.length > 0) return false;
+          const t = (el.textContent || '').trim();
+          if (!t || t.length > 16) return false;
+          if (/^[+-]?[0-9,]+원?$/.test(t)) return false;
+          if (/^\d{4}[-.]\d{2}[-.]\d{2}$/.test(t) || /^\d{1,2}월\s*\d{1,2}일$/.test(t)) return false;
+          if (/^(삭제|수정|편집|수입|지출|고정|현금|카드)$/.test(t)) return false;
+          const cls = String(el.className || '');
+          return /rounded|badge|tag|chip|px-|bg-/.test(cls);
+        });
+
+        if (badges.length > 0) {
+          category = badges[0].textContent.trim();
+        } else {
+          // 괄호 [카테고리] 형태 fallback
+          const br = text.match(/\[([^\]]{1,14})\]/);
+          if (br) category = br[1].trim();
+        }
+
+        return { type, amount, category: category || '기타' };
+      }
+
+      function applyTransactionFilter(root) {
+        // 고정지출 영역이 아닌 수입·지출 내역 행 찾기
+        const allCandidates = Array.from(root.querySelectorAll('div, li, tr')).filter((el) => {
+          if (el.closest('.fin-filter-bar, .fin-pause-bar, .uwrite-compact-bar')) return false;
+          if (el.querySelector('.fin-filter-bar, .fin-pause-bar')) return false;
+
+          // 고정지출 섹션 내부는 제외
+          const sec = el.closest('.cozy-sub-card, .cozy-card, section');
+          if (sec && sec.querySelector('.fin-pause-bar')) return false;
+
+          const hasDelete = el.querySelector('button[onclick*="delete"], button[onclick*="Delete"], button[onclick*="remove"], button[onclick*="Remove"], button[onclick*="del"]');
+          const hasWon = /[0-9,]+\s*원/.test(el.textContent || '');
+          return hasDelete && hasWon && el.offsetHeight > 22 && el.offsetHeight < 180;
+        });
+
+        const rows = allCandidates.filter(el => !allCandidates.some(other => other !== el && el.contains(other)));
+        if (rows.length === 0) return;
+
+        // 가장 많은 행을 가진 공통 부모 컨테이너 선택
+        const parentCount = new Map();
+        rows.forEach(r => parentCount.set(r.parentElement, (parentCount.get(r.parentElement) || 0) + 1));
+        let listContainer = null;
+        let maxCnt = 0;
+        parentCount.forEach((cnt, p) => {
+          if (cnt > maxCnt) { maxCnt = cnt; listContainer = p; }
+        });
+        if (!listContainer) return;
+
+        const targetRows = rows.filter(r => r.parentElement === listContainer);
+        const rowInfos = targetRows.map(r => ({ el: r, ...parseTransactionRowInfo(r) }));
+
+        // 현재 목록의 카테고리 수집
+        const allCategories = Array.from(new Set(rowInfos.map(i => i.category))).filter(Boolean);
+
+        // 필터 적용 및 합계 계산
+        let visibleCount = 0;
+        let visibleIncome = 0;
+        let visibleExpense = 0;
+
+        rowInfos.forEach((info) => {
+          const matchType = txTypeFilter === 'all' || info.type === txTypeFilter;
+          const matchCat = selectedCategories.size === 0 || selectedCategories.has(info.category);
+          const show = matchType && matchCat;
+
+          info.el.classList.toggle('fin-patch-hidden', !show);
+          if (show) {
+            visibleCount++;
+            if (info.type === 'income') visibleIncome += info.amount;
+            else visibleExpense += info.amount;
+          }
+        });
+
+        // 필터 바 주입
+        let bar = listContainer.previousElementSibling;
+        if (!bar || !bar.classList.contains('fin-filter-bar')) {
+          bar = document.createElement('div');
+          bar.className = 'fin-filter-bar';
+          bar.setAttribute('data-uwrite-wrapped', '1');
+          listContainer.insertAdjacentElement('beforebegin', bar);
+        }
+
+        const sumParts = [];
+        if (txTypeFilter !== 'expense' && visibleIncome > 0) sumParts.push(`+${visibleIncome.toLocaleString()}원`);
+        if (txTypeFilter !== 'income' && visibleExpense > 0) sumParts.push(`-${visibleExpense.toLocaleString()}원`);
+        const sumText = sumParts.length > 0 ? sumParts.join(' / ') : '0원';
+
+        bar.innerHTML = `
+          <div class="fin-filter-row justify-between">
+            <div class="fin-filter-row">
+              <button type="button" data-tx-type="all" class="fin-chip-btn ${txTypeFilter === 'all' ? 'active' : ''}">전체</button>
+              <button type="button" data-tx-type="expense" class="fin-chip-btn ${txTypeFilter === 'expense' ? 'active' : ''}">💸 지출만</button>
+              <button type="button" data-tx-type="income" class="fin-chip-btn ${txTypeFilter === 'income' ? 'active' : ''}">💰 수입만</button>
+            </div>
+            <span class="text-[11px] font-bold" style="color: var(--ink-mid);">
+              ${visibleCount}건 · ${sumText}
+            </span>
+          </div>
+          ${allCategories.length > 0 ? `
+            <div class="fin-filter-row pt-1.5" style="border-top: 1px dashed var(--line-subtle, rgba(0,0,0,0.08));">
+              <button type="button" data-tx-cat="__ALL__" class="fin-chip-btn ${selectedCategories.size === 0 ? 'active' : ''}">전체 카테고리</button>
+              ${allCategories.map(cat => `
+                <button type="button" data-tx-cat="${cat.replace(/"/g, '&quot;')}"
+                        class="fin-chip-btn ${selectedCategories.has(cat) ? 'active' : ''}">${cat}</button>
+              `).join('')}
+            </div>
+          ` : ''}
+        `;
+
+        // 유형 버튼 이벤트
+        bar.querySelectorAll('[data-tx-type]').forEach((btn) => {
+          btn.onclick = (e) => {
+            e.stopPropagation();
+            txTypeFilter = btn.getAttribute('data-tx-type') || 'all';
+            applyTransactionFilter(root);
+          };
+        });
+
+        // 카테고리 버튼 이벤트 (다중 선택 가능)
+        bar.querySelectorAll('[data-tx-cat]').forEach((btn) => {
+          btn.onclick = (e) => {
+            e.stopPropagation();
+            const cat = btn.getAttribute('data-tx-cat');
+            if (cat === '__ALL__') {
+              selectedCategories.clear();
+            } else if (selectedCategories.has(cat)) {
+              selectedCategories.delete(cat);
+            } else {
+              selectedCategories.add(cat);
+            }
+            applyTransactionFilter(root);
+          };
+        });
+      }
+
+      function runFinanceFilters() {
+        const root = getFinanceRoot();
+        if (!root) return;
+        applyFixedExpensePauseFilter(root);
+        applyTransactionFilter(root);
+      }
+
+      function scheduleRun() {
+        clearTimeout(scanTimer);
+        scanTimer = setTimeout(runFinanceFilters, 100);
+      }
+
+      function bootPatch() {
+        injectFinanceFilterStyle();
+        runFinanceFilters();
+        const obs = new MutationObserver(scheduleRun);
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bootPatch);
+      } else {
+        bootPatch();
+      }
+    })();
+
   </script>
 </body>
 </html>
