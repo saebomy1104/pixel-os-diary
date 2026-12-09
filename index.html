@@ -40911,6 +40911,381 @@
       }
     })();
 
+    // ==================== [공용 패치 v2] 카드 내 수정 버튼 숨김 & 카드 클릭 시 바로 수정하기 ====================
+    (function applyUniversalCardClickToEditPatch() {
+      const SKIP_KEYS = new Set([
+        'id', 'uid', 'createdAt', 'updatedAt', 'timestamp',
+        'gcalEventId', 'gcalCalendarId', 'gcalSyncedHash', 'isAutoHoliday'
+      ]);
+
+      const FIELD_LABELS = {
+        title: '제목', name: '이름', label: '이름',
+        date: '날짜', endDate: '종료 날짜', startTime: '시작 시간', endTime: '종료 시간',
+        amount: '금액', price: '가격', cost: '비용',
+        category: '카테고리', categoryId: '카테고리', tag: '태그', type: '구분',
+        memo: '메모', note: '메모', content: '내용', desc: '설명', description: '설명', text: '내용',
+        location: '장소', place: '장소', address: '주소',
+        rating: '평점', score: '점수', stars: '별점',
+        url: '링크', link: '링크',
+        image: '사진', img: '사진', photo: '사진', thumb: '사진', thumbnail: '사진',
+        done: '완료 여부', checked: '체크 여부', completed: '완료 여부'
+      };
+
+      let activeEditTarget = null;
+      let hideTimer = null;
+
+      function injectCardEditStyle() {
+        if (document.getElementById('universal-card-edit-style')) return;
+        const st = document.createElement('style');
+        st.id = 'universal-card-edit-style';
+        st.textContent = `
+          .universal-hidden-edit-btn {
+            display: none !important;
+          }
+          .universal-editable-card {
+            cursor: pointer !important;
+            transition: transform 0.12s ease, box-shadow 0.12s ease;
+          }
+          .universal-editable-card:hover {
+            transform: translateY(-1px);
+          }
+          #universal-card-edit-backdrop {
+            position: fixed;
+            inset: 0;
+            z-index: 99990;
+            background: rgba(0, 0, 0, 0.35);
+            backdrop-filter: blur(2px);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+          }
+          #universal-card-edit-backdrop.hidden {
+            display: none !important;
+          }
+        `;
+        document.head.appendChild(st);
+      }
+
+      // 1) 카드 내부의 '수정' 버튼만 찾아서 숨기기 (설정/프로필 등 일반 버튼은 보호)
+      function isCardEditButton(btn) {
+        if (!btn || btn.tagName !== 'BUTTON') return false;
+        if (btn.closest('#universal-card-edit-backdrop')) return false;
+
+        const txt = (btn.textContent || '').trim();
+        const oc = btn.getAttribute('onclick') || '';
+        const looksLikeEdit =
+          /^(수정|편집|✏️|✎|edit)$/i.test(txt) ||
+          /startEdit|editItem|editEntry|editEvent|editCard/i.test(oc);
+
+        if (!looksLikeEdit) return false;
+
+        // 같은 카드(상위 3단계 이내)에 삭제 버튼이 함께 있는 경우에만 카드용 수정 버튼으로 판별
+        let parent = btn.parentElement;
+        for (let i = 0; i < 3 && parent && parent !== document.body; i++) {
+          const hasDeleteSibling = parent.querySelector(
+            'button[onclick*="delete"], button[onclick*="Delete"], button[onclick*="remove"], button[onclick*="Remove"], button[onclick*="del"]'
+          );
+          if (hasDeleteSibling) return true;
+          parent = parent.parentElement;
+        }
+        return false;
+      }
+
+      function hideAllCardEditButtons() {
+        document.querySelectorAll('button').forEach((btn) => {
+          if (btn.classList.contains('universal-hidden-edit-btn')) return;
+          if (isCardEditButton(btn)) {
+            btn.classList.add('universal-hidden-edit-btn');
+            const card = findClosestDataCard(btn);
+            if (card) card.classList.add('universal-editable-card');
+          }
+        });
+      }
+
+      function scheduleHideEditButtons() {
+        clearTimeout(hideTimer);
+        hideTimer = setTimeout(hideAllCardEditButtons, 60);
+      }
+
+      // 2) state 내 모든 배열에서 id로 해당 데이터 객체 찾기
+      function findItemInStateById(targetId) {
+        if (!targetId || typeof state === 'undefined' || !state) return null;
+        const idStr = String(targetId).trim();
+
+        for (const key of Object.keys(state)) {
+          const val = state[key];
+          if (!Array.isArray(val)) continue;
+          const found = val.find(it => it && typeof it === 'object' && String(it.id ?? '') === idStr);
+          if (found) return { item: found, arrayKey: key };
+        }
+        return null;
+      }
+
+      // 3) 카드 요소에서 id 추출
+      function extractIdFromCard(cardEl) {
+        if (!cardEl) return '';
+        const directId = cardEl.dataset?.id || cardEl.dataset?.itemId || cardEl.dataset?.entryId;
+        if (directId) return directId;
+
+        const btns = cardEl.querySelectorAll('button[onclick], [onclick]');
+        for (const btn of btns) {
+          const oc = btn.getAttribute('onclick') || '';
+          const m = oc.match(/\(\s*['"]([^'"]+)['"]/);
+          if (m && m[1]) return m[1];
+          const mNum = oc.match(/\(\s*(\d+)\s*\)/);
+          if (mNum && mNum[1]) return mNum[1];
+        }
+        return '';
+      }
+
+      // 4) 클릭한 요소의 상위에서 데이터 카드 탐색
+      function findClosestDataCard(startEl) {
+        let el = startEl;
+        let depth = 0;
+        while (el && el !== document.body && depth < 7) {
+          if (
+            el.id === 'universal-card-edit-backdrop' ||
+            el.classList?.contains('desktop-icon') ||
+            el.classList?.contains('calendar-cell')
+          ) {
+            return null;
+          }
+          const hasDeleteOrEdit = el.querySelector(
+            'button[onclick*="delete"], button[onclick*="Delete"], button[onclick*="remove"], button[onclick*="Remove"], button[onclick*="del"], button[onclick*="Edit"], button[onclick*="edit"]'
+          );
+          const hasDataId = el.dataset?.id || el.dataset?.itemId || el.dataset?.entryId;
+          if ((hasDeleteOrEdit || hasDataId) && el.offsetHeight < 520 && el.offsetWidth < 900) {
+            return el;
+          }
+          el = el.parentElement;
+          depth++;
+        }
+        return null;
+      }
+
+      // 5) 공용 수정 모달 생성
+      function ensureUniversalEditModal() {
+        let backdrop = document.getElementById('universal-card-edit-backdrop');
+        if (backdrop) return backdrop;
+
+        backdrop = document.createElement('div');
+        backdrop.id = 'universal-card-edit-backdrop';
+        backdrop.className = 'hidden';
+        backdrop.innerHTML = `
+          <div class="w-full max-w-md max-h-[85vh] overflow-y-auto rounded-2xl p-5 shadow-2xl cozy-sub-card"
+               style="background: var(--paper, #fff); border: 1px solid var(--line-subtle, #e5e7eb);"
+               onclick="event.stopPropagation()">
+            <div class="flex items-center justify-between mb-3 pb-2" style="border-bottom: 1px dashed var(--line-subtle, #e5e7eb);">
+              <h3 class="text-sm font-bold" style="color: var(--ink-main, #222);">✏️ 내용 수정하기</h3>
+              <button type="button" id="universal-edit-close-btn"
+                      class="w-7 h-7 rounded-lg cozy-btn text-xs font-bold flex items-center justify-center">✕</button>
+            </div>
+            <form id="universal-card-edit-form" class="space-y-3"></form>
+            <div class="flex items-center justify-end gap-2 mt-4 pt-3" style="border-top: 1px dashed var(--line-subtle, #e5e7eb);">
+              <button type="button" id="universal-edit-cancel-btn"
+                      class="px-3.5 py-2 rounded-xl cozy-btn text-xs font-bold">취소</button>
+              <button type="button" id="universal-edit-save-btn"
+                      class="px-4 py-2 rounded-xl cozy-btn accent-btn text-xs font-bold">저장하기</button>
+            </div>
+          </div>
+        `;
+        document.body.appendChild(backdrop);
+
+        backdrop.addEventListener('click', closeUniversalEditModal);
+        document.getElementById('universal-edit-close-btn').addEventListener('click', closeUniversalEditModal);
+        document.getElementById('universal-edit-cancel-btn').addEventListener('click', closeUniversalEditModal);
+        document.getElementById('universal-edit-save-btn').addEventListener('click', saveUniversalEditModal);
+        return backdrop;
+      }
+
+      function closeUniversalEditModal() {
+        const backdrop = document.getElementById('universal-card-edit-backdrop');
+        if (backdrop) backdrop.classList.add('hidden');
+        activeEditTarget = null;
+      }
+
+      function isImageKey(key, val) {
+        return /^(image|img|photo|thumb|thumbnail|cover)$/i.test(key) ||
+          (typeof val === 'string' && val.startsWith('data:image/'));
+      }
+
+      function openUniversalEditModal(target) {
+        activeEditTarget = target;
+        const backdrop = ensureUniversalEditModal();
+        const form = document.getElementById('universal-card-edit-form');
+        form.innerHTML = '';
+
+        const item = target.item;
+        const keys = Object.keys(item).filter(k => !SKIP_KEYS.has(k) && typeof item[k] !== 'object');
+
+        keys.forEach((key) => {
+          const val = item[key];
+          const label = FIELD_LABELS[key] || key;
+          const wrap = document.createElement('div');
+          wrap.className = 'space-y-1';
+
+          if (typeof val === 'boolean') {
+            wrap.className = 'flex items-center justify-between py-1';
+            wrap.innerHTML = `
+              <label class="text-xs font-bold" style="color: var(--ink-mid);">${label}</label>
+              <input type="checkbox" data-field-key="${key}" data-field-type="boolean" ${val ? 'checked' : ''} class="w-4 h-4 accent-current" />
+            `;
+          } else if (isImageKey(key, val)) {
+            wrap.innerHTML = `
+              <label class="block text-xs font-bold" style="color: var(--ink-mid);">${label}</label>
+              <div class="flex items-center gap-2">
+                <input type="text" data-field-key="${key}" data-field-type="string"
+                       class="flex-1 px-2.5 py-1.5 rounded-lg theme-input text-xs"
+                       placeholder="이미지 주소 또는 파일 선택" />
+                <label class="px-2.5 py-1.5 rounded-lg cozy-btn text-[11px] font-bold cursor-pointer shrink-0">
+                  사진 변경
+                  <input type="file" accept="image/*" class="hidden" data-file-for="${key}" />
+                </label>
+              </div>
+              ${val ? `<img src="${val}" data-preview-for="${key}" class="mt-1.5 w-20 h-20 object-cover rounded-lg border" />` : `<img data-preview-for="${key}" class="hidden mt-1.5 w-20 h-20 object-cover rounded-lg border" />`}
+            `;
+            const inp = wrap.querySelector(`input[data-field-key="${key}"]`);
+            inp.value = String(val ?? '');
+            const fileInp = wrap.querySelector(`input[data-file-for="${key}"]`);
+            fileInp.addEventListener('change', (e) => {
+              const file = e.target.files?.[0];
+              if (!file) return;
+              const reader = new FileReader();
+              reader.onload = (ev) => {
+                const dataUrl = String(ev.target?.result || '');
+                inp.value = dataUrl;
+                const prev = wrap.querySelector(`img[data-preview-for="${key}"]`);
+                if (prev) {
+                  prev.src = dataUrl;
+                  prev.classList.remove('hidden');
+                }
+              };
+              reader.readAsDataURL(file);
+            });
+          } else if (key === 'date' || key === 'endDate') {
+            wrap.innerHTML = `
+              <label class="block text-xs font-bold" style="color: var(--ink-mid);">${label}</label>
+              <input type="date" data-field-key="${key}" data-field-type="string"
+                     class="w-full px-2.5 py-1.5 rounded-lg theme-input text-xs font-bold" />
+            `;
+            wrap.querySelector('input').value = String(val ?? '');
+          } else if (key === 'startTime' || key === 'endTime') {
+            wrap.innerHTML = `
+              <label class="block text-xs font-bold" style="color: var(--ink-mid);">${label}</label>
+              <input type="time" data-field-key="${key}" data-field-type="string"
+                     class="w-full px-2.5 py-1.5 rounded-lg theme-input text-xs font-bold" />
+            `;
+            wrap.querySelector('input').value = String(val ?? '');
+          } else if (typeof val === 'number' || /^(amount|price|cost|rating|score)$/i.test(key)) {
+            wrap.innerHTML = `
+              <label class="block text-xs font-bold" style="color: var(--ink-mid);">${label}</label>
+              <input type="number" step="any" data-field-key="${key}" data-field-type="number"
+                     class="w-full px-2.5 py-1.5 rounded-lg theme-input text-xs font-bold" />
+            `;
+            wrap.querySelector('input').value = String(val ?? '');
+          } else if (/^(memo|note|content|desc|description|text|review|recipe)$/i.test(key) || String(val ?? '').length > 45 || String(val ?? '').includes('\n')) {
+            wrap.innerHTML = `
+              <label class="block text-xs font-bold" style="color: var(--ink-mid);">${label}</label>
+              <textarea rows="3" data-field-key="${key}" data-field-type="string"
+                        class="w-full px-2.5 py-1.5 rounded-lg theme-input text-xs leading-relaxed"></textarea>
+            `;
+            wrap.querySelector('textarea').value = String(val ?? '');
+          } else {
+            wrap.innerHTML = `
+              <label class="block text-xs font-bold" style="color: var(--ink-mid);">${label}</label>
+              <input type="text" data-field-key="${key}" data-field-type="string"
+                     class="w-full px-2.5 py-1.5 rounded-lg theme-input text-xs font-bold" />
+            `;
+            wrap.querySelector('input').value = String(val ?? '');
+          }
+
+          form.appendChild(wrap);
+        });
+
+        backdrop.classList.remove('hidden');
+      }
+
+      // 6) 수정 내용 저장 및 화면 갱신
+      function refreshAllViewsAfterEdit() {
+        const safeRenderFns = [
+          'renderAll', 'renderDiary', 'renderDesktopWidgets', 'renderEventModalList',
+          'renderBudget', 'renderFinance', 'renderAccount', 'renderLedger',
+          'renderGourmet', 'renderRecipes', 'renderRecipeList', 'renderFoodList',
+          'renderMemos', 'renderMemoList', 'renderWishlist', 'renderBooks', 'renderHabits', 'renderTodos'
+        ];
+        safeRenderFns.forEach((fn) => {
+          if (typeof window[fn] === 'function') {
+            try { window[fn](); } catch (e) {}
+          }
+        });
+        scheduleHideEditButtons();
+      }
+
+      function saveUniversalEditModal() {
+        if (!activeEditTarget?.item) return closeUniversalEditModal();
+        const item = activeEditTarget.item;
+        const fields = document.querySelectorAll('#universal-card-edit-form [data-field-key]');
+
+        fields.forEach((el) => {
+          const key = el.getAttribute('data-field-key');
+          const type = el.getAttribute('data-field-type');
+          if (!key) return;
+          if (type === 'boolean') {
+            item[key] = Boolean(el.checked);
+          } else if (type === 'number') {
+            const num = Number(el.value);
+            item[key] = Number.isNaN(num) ? 0 : num;
+          } else {
+            item[key] = el.value;
+          }
+        });
+
+        if (typeof window.saveState === 'function') window.saveState();
+        refreshAllViewsAfterEdit();
+        closeUniversalEditModal();
+        if (typeof window.showToast === 'function') showToast('✏️ 수정 내용이 저장되었습니다!');
+      }
+
+      // 7) 전역 카드 클릭 감지
+      document.addEventListener('click', (e) => {
+        if (e.target.closest('button, a, input, select, textarea, label, [contenteditable]')) return;
+        if (e.target.closest('#universal-card-edit-backdrop')) return;
+
+        const card = findClosestDataCard(e.target);
+        if (!card) return;
+
+        // 숨겨둔 전용 '수정' 버튼이 있으면 그 동작을 그대로 실행
+        const nativeEditBtn = card.querySelector('button.universal-hidden-edit-btn, button[onclick*="Edit"], button[onclick*="edit"]');
+        if (nativeEditBtn) {
+          nativeEditBtn.click();
+          return;
+        }
+
+        const extractedId = extractIdFromCard(card);
+        if (!extractedId) return;
+
+        const target = findItemInStateById(extractedId);
+        if (!target) return;
+
+        e.stopPropagation();
+        openUniversalEditModal(target);
+      });
+
+      function bootPatch() {
+        injectCardEditStyle();
+        hideAllCardEditButtons();
+        const obs = new MutationObserver(scheduleHideEditButtons);
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bootPatch);
+      } else {
+        bootPatch();
+      }
+    })();
+
   </script>
 </body>
 </html>
