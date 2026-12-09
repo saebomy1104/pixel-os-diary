@@ -41971,23 +41971,34 @@
       }
     })();
 
-// ==================== [백업 복원 & 폴라로이드 안정화 패치] 백업 불러오기 시 클라우드 덮어쓰기 방지 · 캘린더 재전송 · 엑박 방지 ====================
-    (function applyBackupRestoreAndPolaroidFixPatch() {
+// ==================== [백업 복원 & 폴라로이드 안정화 패치 v2] 삭제된 구글 하위 달력 자동 재생성 + 일정 전체 재전송 ====================
+    (function applyBackupRestoreAndPolaroidFixPatchV2() {
       let lastValidPolaroidSrcMap = new Map();
 
-      // 1) 백업 데이터 내 옛날 캘린더 연동 흔적 초기화 -> 새 일정으로 인식해 애플·구글 캘린더에 100% 재등록되도록 처리
+      // 1) 카테고리 달력 ID + 일정 연동 ID를 모두 초기화하여, 구글에서 달력을 지웠더라도 새로 달력을 만들고 100% 재등록
       window.forceReExportAllEventsToCalendar = function () {
         if (typeof state === 'undefined' || !state) return;
 
+        // 삭제된 구글 하위 달력 매핑 초기화 -> 동기화 시 구글 캘린더 목록을 다시 확인하고 없으면 새로 생성함
+        if (Array.isArray(state.categories)) {
+          state.categories.forEach((cat) => {
+            if (!cat) return;
+            delete cat.gcalCalendarId;
+            delete cat.gcalSyncedName;
+            delete cat.gcalSyncedColor;
+          });
+        }
+
+        // 일정 전송 흔적 초기화 -> 모든 일정을 새 일정으로 다시 전송
         if (Array.isArray(state.events)) {
           state.events.forEach((ev) => {
             if (!ev) return;
             delete ev.gcalEventId;
+            delete ev.gcalCalendarId;
             delete ev.gcalSyncedHash;
           });
         }
 
-        // 최신 타임스탬프로 강제 저장하여 Firebase의 '빈 데이터'가 백업본을 덮어쓰지 못하게 고정
         state.updatedAt = Date.now();
         state.lastModified = Date.now();
 
@@ -42002,18 +42013,17 @@
         if (typeof window.renderDesktopWidgets === 'function') window.renderDesktopWidgets();
 
         if (typeof window.syncAllDiaryEventsToCalendarNow === 'function') {
-          setTimeout(() => window.syncAllDiaryEventsToCalendarNow(), 350);
+          setTimeout(() => window.syncAllDiaryEventsToCalendarNow(), 400);
         }
       };
 
-      // 2) 백업 파일 불러오기 함수 후킹: 복원 완료 즉시 타임스탬프 갱신 & 캘린더 전체 재전송
+      // 2) 백업 파일 불러오기 시에도 카테고리 달력 매핑 + 일정 전송 흔적 함께 리셋 후 재전송
       const origImportBackup = window.importFullDiaryBackupFile;
-      if (typeof origImportBackup === 'function' && !origImportBackup.__restoreFixHooked) {
+      if (typeof origImportBackup === 'function' && !origImportBackup.__restoreFixHookedV2) {
         window.importFullDiaryBackupFile = function () {
           const beforeCount = Array.isArray(state?.events) ? state.events.length : -1;
           const ret = origImportBackup.apply(this, arguments);
 
-          // 파일 읽기(FileReader 비동기) 완료 감지 후 자동 클린 & 재내보내기
           let checks = 0;
           const timer = setInterval(() => {
             checks++;
@@ -42029,10 +42039,10 @@
 
           return ret;
         };
-        window.importFullDiaryBackupFile.__restoreFixHooked = true;
+        window.importFullDiaryBackupFile.__restoreFixHookedV2 = true;
       }
 
-      // 3) 시작 메뉴 캘린더 카드에 '📤 전체 다시 내보내기' 복구 버튼 추가 (백업 이미 불러온 상태에서도 즉시 전송 가능)
+      // 3) 시작 메뉴 캘린더 카드에 '📤 전체 재전송' 버튼 유지
       function injectReExportButton() {
         const box = document.getElementById('start-gcal-sync-box');
         if (!box) return;
@@ -42051,27 +42061,23 @@
         disconnectBtn.insertAdjacentElement('beforebegin', btn);
       }
 
-      // 4) 바탕화면 폴라로이드 이미지 엑박(깜빡임) 방지 가드
+      // 4) 바탕화면 폴라로이드 이미지 엑박 방지
       function guardPolaroidImages() {
         const imgs = document.querySelectorAll(
           '#desktop-root img, .polaroid img, [id*="polaroid"] img, [class*="polaroid"] img'
         );
 
         imgs.forEach((img, idx) => {
-          const key = img.id || img.closest('[id]')?.id || ` desktop_img_${idx}`;
+          const key = img.id || img.closest('[id]')?.id || `desktop_img_${idx}`;
           const src = (img.getAttribute('src') || '').trim();
 
-          // 정상 이미지 주소 기억
           if (src && src !== 'undefined' && src !== 'null' && !src.endsWith('/null') && !src.endsWith('/undefined')) {
             if (src.startsWith('data:image/') || src.startsWith('http') || src.startsWith('blob:')) {
               lastValidPolaroidSrcMap.set(key, src);
             }
           } else {
-            // 재렌더링 중 빈 값이나 잘못된 값으로 바뀌면 직전 정상 이미지 즉시 복원
             const cachedSrc = lastValidPolaroidSrcMap.get(key);
-            if (cachedSrc) {
-              img.setAttribute('src', cachedSrc);
-            }
+            if (cachedSrc) img.setAttribute('src', cachedSrc);
           }
 
           if (!img.dataset.polaroidErrHooked) {
@@ -42079,9 +42085,7 @@
             img.addEventListener('error', () => {
               const cur = (img.getAttribute('src') || '').trim();
               const cachedSrc = lastValidPolaroidSrcMap.get(key);
-              if (cachedSrc && cur !== cachedSrc) {
-                img.setAttribute('src', cachedSrc);
-              }
+              if (cachedSrc && cur !== cachedSrc) img.setAttribute('src', cachedSrc);
             });
           }
         });
