@@ -5985,7 +5985,8 @@
       renderDesktopWidgets();
     }
 
-    function renderDesktopWidgets() {
+function renderDesktopWidgets() {
+      if (document.activeElement?.closest('[id^="desk-widget-sticky-"]')) return;
       const container = document.getElementById('desktop-widgets-layer');
       const activeIds = getOrderedWidgetIds().filter(id => {
         if (id === 'sticky') {
@@ -6424,8 +6425,9 @@
             </div>
           </div>
           <div class="p-3 flex-1 min-h-0 flex">
-            <textarea
+<textarea
                       oninput="updateStickyText(this.value, '${note.id}')"
+                      onblur="updateStickyText(this.value, '${note.id}', true)"
                       placeholder="바탕화면 포스트잇 메모..."
                       class="w-full h-full bg-transparent text-xs font-normal leading-relaxed resize-none focus:outline-none select-text"
                       style="color: ${curColor.ink};">${escapeHtml(note.text || '')}</textarea>
@@ -6447,7 +6449,8 @@
       saveState();
       renderDesktopWidgets();
     }
-    function updateStickyText(val, noteId = '') {
+let stickySaveTimer = null;
+    function updateStickyText(val, noteId = '', immediate = false) {
       if (noteId) {
         const note = getStickyNotesList().find(n => n.id === noteId);
         if (note) note.text = val;
@@ -6456,7 +6459,12 @@
         const notes = getStickyNotesList();
         if (notes[0]) notes[0].text = val;
       }
-      saveState();
+      clearTimeout(stickySaveTimer);
+      if (immediate) {
+        saveState();
+      } else {
+        stickySaveTimer = setTimeout(() => saveState(), 600);
+      }
     }
 
     function getLatestDailyPhoto() {
@@ -42169,109 +42177,6 @@ const filtered = state.budget.transactions
     })();
 
 
-// ==================== [메모위젯 안정화 패치] 바탕화면 메모장 포커스 풀림 및 백스페이스 뒤로가기 방지 ====================
-    (function applyDesktopMemoFocusFixOnly() {
-      let observerTimer = null;
-      let lastMemoSnap = null;
-
-      function isDesktopMemoField(el) {
-        if (!el || !el.tagName) return false;
-        const tag = el.tagName.toUpperCase();
-        const isEditable = tag === 'TEXTAREA' || tag === 'INPUT' || el.isContentEditable;
-        if (!isEditable) return false;
-        if (el.closest('.app-window, [id^="win-"], [id*="modal"], [id*="backdrop"]')) return false;
-        return Boolean(el.closest('#desktop-root, [id*="widget"], [class*="widget"], [id*="memo"], [class*="memo"]'));
-      }
-
-      function hookDesktopWidgetsRenderForMemo() {
-        ['renderDesktopWidgets', 'renderWidgets', 'renderMemoWidget'].forEach((fnName) => {
-          const orig = window[fnName];
-          if (typeof orig === 'function' && !orig.__memoFocusGuarded) {
-            window[fnName] = function () {
-              const active = document.activeElement;
-              if (isDesktopMemoField(active)) {
-                if (!active.__memoBlurSyncHooked) {
-                  active.__memoBlurSyncHooked = true;
-                  active.addEventListener('blur', () => {
-                    setTimeout(() => {
-                      if (!isDesktopMemoField(document.activeElement)) orig.apply(window, []);
-                    }, 80);
-                  }, { once: true });
-                }
-                return;
-              }
-              return orig.apply(this, arguments);
-            };
-            window[fnName].__memoFocusGuarded = true;
-          }
-        });
-      }
-
-      if (!window.__memoBackspaceGuardAdded) {
-        window.__memoBackspaceGuardAdded = true;
-
-        document.addEventListener('keydown', (e) => {
-          const el = e.target;
-          if (isDesktopMemoField(el)) {
-            e.stopPropagation();
-            if (e.key === 'Backspace') {
-              lastMemoSnap = {
-                id: el.id || '',
-                placeholder: el.getAttribute('placeholder') || '',
-                start: el.selectionStart,
-                end: el.selectionEnd
-              };
-            }
-          } else if (e.key === 'Backspace') {
-            const tag = (el?.tagName || '').toUpperCase();
-            const inAnyInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable;
-            if (!inAnyInput) e.preventDefault();
-          }
-        }, true);
-
-        document.addEventListener('input', (e) => {
-          const el = e.target;
-          if (!isDesktopMemoField(el)) return;
-          lastMemoSnap = {
-            id: el.id || '',
-            placeholder: el.getAttribute('placeholder') || '',
-            val: el.value,
-            pos: el.selectionStart
-          };
-
-          requestAnimationFrame(() => {
-            if (document.activeElement && document.activeElement !== document.body) return;
-            if (!lastMemoSnap) return;
-            let target = lastMemoSnap.id ? document.getElementById(lastMemoSnap.id) : null;
-            if (!target && lastMemoSnap.placeholder) {
-              target = document.querySelector(`textarea[placeholder="${lastMemoSnap.placeholder.replace(/"/g, '\\"')}"]`);
-            }
-            if (!target) target = Array.from(document.querySelectorAll('textarea')).find(isDesktopMemoField);
-            if (target) {
-              target.focus();
-              if (typeof lastMemoSnap.pos === 'number') {
-                try { target.setSelectionRange(lastMemoSnap.pos, lastMemoSnap.pos); } catch (err) {}
-              }
-            }
-          });
-        }, true);
-      }
-
-      function boot() {
-        hookDesktopWidgetsRenderForMemo();
-        const obs = new MutationObserver(() => {
-          clearTimeout(observerTimer);
-          observerTimer = setTimeout(hookDesktopWidgetsRenderForMemo, 60);
-        });
-        obs.observe(document.body, { childList: true, subtree: true });
-      }
-
-      if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', boot);
-      } else {
-        boot();
-      }
-    })();
 
   </script>
 </body>
