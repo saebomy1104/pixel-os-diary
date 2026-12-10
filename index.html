@@ -4104,7 +4104,7 @@ class="h-8 w-24 focus-within:w-36 sm:w-48 sm:focus-within:w-48 md:w-56 md:focus-
       { id: 'polaroid', name: '폴라로이드 액자',    desc: '사각 폴라로이드 사진 프레임' }
     ];
 
-    const BUDGET_EXPENSE_CATS = ['생활비', '식비·카페', '취미비용', '쇼핑·패션', '교통·차량', '주거·통신', '문화·여가', '학교·교재', '적금·저축', '비상금', '의료·건강', '기타지출'];
+const BUDGET_EXPENSE_CATS = ['생활비', '식비·카페', '취미비용', '쇼핑·패션', '교통·차량', '주거·통신', '문화·여가', '학교·교재', '신용카드납부', '적금·저축', '비상금', '의료·건강', '기타지출'];
     const BUDGET_INCOME_CATS = ['급여·알바', '용돈', '장학금', '중고거래·부수입', '기타수입'];
     const BUDGET_CHART_PALETTE = [
       '#E98B7E', '#F3B664', '#84B59F', '#7EA8BE', '#B39CD0',
@@ -9682,8 +9682,8 @@ let stickySaveTimer = null;
         || { id: 'pm_fallback', type: 'debit', name: '기본 결제수단', color: '#E8D9C5', billingDay: 14, initialBalance: 0, image: '' };
     }
 
-    function getCreditInstallmentForMonth(tx, targetYM) {
-      if (tx.kind !== 'expense') return null;
+function getCreditInstallmentForMonth(tx, targetYM) {
+      if (tx.kind !== 'expense' || tx.creditBillKey) return null;
       const pm = getPaymentMethod(tx.methodId);
       if (!pm || pm.type !== 'credit') return null;
 
@@ -9745,17 +9745,17 @@ let stickySaveTimer = null;
           } else {
             const amt = Number(tx.amount) || 0;
             monthUsageTotal += amt;
-            if (stat) {
+            if (stat && !tx.creditBillKey) {
               stat.monthSpent += amt;
               stat.monthCount += 1;
             }
-            if (pm.type === 'debit' || pm.type === 'cash') {
+            if (!tx.creditBillKey && (pm.type === 'debit' || pm.type === 'cash')) {
               monthImmediateOutflow += amt;
             }
           }
         }
 
-        if (pm.type === 'credit' && tx.kind === 'expense') {
+        if (pm.type === 'credit' && tx.kind === 'expense' && !tx.creditBillKey) {
           const billThis = getCreditInstallmentForMonth(tx, ym);
           if (billThis) {
             monthCreditBill += billThis.amount;
@@ -9787,7 +9787,6 @@ let stickySaveTimer = null;
         perMethod
       };
     }
-
     function navigateBudgetMonth(dir) {
       budgetCursorDate = new Date(budgetCursorDate.getFullYear(), budgetCursorDate.getMonth() + dir, 1);
       const ym = formatMonthKey(budgetCursorDate);
@@ -10759,14 +10758,16 @@ let stickySaveTimer = null;
       showToast(linkedAssetId ? '내역이 기록되고 적금·비상금 잔액에 반영되었습니다!' : '가계부 내역이 등록되었습니다!');
     }
 
-    function deleteBudgetTransaction(txId) {
+function deleteBudgetTransaction(txId) {
       const tx = state.budget.transactions.find(t => t.id === txId);
+      if (tx && tx.creditBillKey && state.budget.paidBills) {
+        delete state.budget.paidBills[tx.creditBillKey];
+      }
       if (tx && tx.linkedAssetId) {
         const targetAsset = (state.budget.assets || []).find(a => a.id === tx.linkedAssetId);
         if (targetAsset) {
           const isDebt = targetAsset.type === 'minus' || targetAsset.type === 'loan';
           const amt = Number(tx.amount) || 0;
-          // Reverse the original balance effect accurately for both savings and debt accounts
           const reverseDelta = (!isDebt)
             ? (tx.kind === 'expense' ? -amt : amt)
             : (tx.kind === 'expense' ? amt : -amt);
@@ -10792,6 +10793,8 @@ let stickySaveTimer = null;
       let statusBadge = '';
       if (isInc) {
         statusBadge = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">수입 입금</span>`;
+      } else if (tx.creditBillKey) {
+        statusBadge = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">✓ 카드대금 납부완료</span>`;
       } else if (pm.type === 'credit') {
         const [, bm] = (tx.firstBillMonth || addMonthsToYM(tx.date.slice(0, 7), 1)).split('-').map(Number);
         const instTxt = (tx.installments || 1) > 1 ? ` · ${tx.installments}개월 할부` : ' · 일시불';
@@ -11924,10 +11927,66 @@ const filtered = state.budget.transactions
       `;
     }
 
-    function toggleCreditBillPaid(billKey) {
-      state.budget.paidBills[billKey] = !state.budget.paidBills[billKey];
+function toggleCreditBillPaid(billKey) {
+      if (!billKey || typeof billKey !== 'string' || billKey.length < 9) return;
+      if (!state.budget.paidBills || typeof state.budget.paidBills !== 'object') {
+        state.budget.paidBills = {};
+      }
+
+      const nextPaid = !state.budget.paidBills[billKey];
+      state.budget.paidBills[billKey] = nextPaid;
+
+      const ym = billKey.slice(0, 7);
+      const pmId = billKey.slice(8);
+      const pm = getPaymentMethod(pmId);
+      const [, curM] = ym.split('-').map(Number);
+
+      // 동일 청구건으로 기존에 자동 생성된 내역 정리
+      state.budget.transactions = (state.budget.transactions || []).filter(
+        t => t.creditBillKey !== billKey
+      );
+
+      if (nextPaid) {
+        const stats = computeBudgetMonthStats(ym);
+        const mStat = stats.perMethod[pmId];
+        const billAmount = Math.round(Number(mStat?.thisMonthBill) || 0);
+        const itemCount = mStat?.thisMonthBillItems?.length || 0;
+
+        const expCats = getBudgetCategories('expense');
+        if (!expCats.includes('신용카드')) {
+          expCats.push('신용카드');
+        }
+
+        if (billAmount > 0) {
+          const txDate = getClampedDateForYM(ym, pm.billingDay || 14);
+          state.budget.transactions.push({
+            id: 'tx_cbill_' + Date.now(),
+            date: txDate,
+            kind: 'expense',
+            methodId: pm.id,
+            category: '신용카드',
+            title: `${pm.name} (${curM}월 카드대금 납부)`,
+            memo: `신용카드 청구분${itemCount > 0 ? `(${itemCount}건)` : ''} 납부완료 자동 반영`,
+            amount: billAmount,
+            installments: 1,
+            firstBillMonth: ym,
+            creditBillKey: billKey
+          });
+          saveState();
+          renderBudget();
+          showToast(`💳 '${pm.name}' 납부완료! 수입·지출에 [신용카드] ${formatWon(billAmount)}이 기록되었습니다.`);
+          return;
+        } else {
+          saveState();
+          renderBudget();
+          showToast(`'${pm.name}' 이번 달 청구 금액이 0원이라 납부 완료 상태만 체크했습니다.`);
+          return;
+        }
+      }
+
       saveState();
       renderBudget();
+      showToast(`'${pm.name}' 납부완료가 해제되어 수입·지출 내역에서도 제외되었습니다.`);
     }
 
     // TAB 4: Assets, Savings, Emergency Fund, Minus Account & Loans Management
@@ -12912,9 +12971,9 @@ const filtered = state.budget.transactions
     }
 
     function refreshEditTxCreditControls() {
-      const pmId = document.getElementById('etx-method')?.value;
-      const pm = getPaymentMethod(pmId);
-      const isCreditExpense = editTxModalKind === 'expense' && pm && pm.type === 'credit';
+const txId = document.getElementById('etx-id')?.value;
+      const editingTx = txId ? (state.budget.transactions || []).find(t => t.id === txId) : null;
+      const isCreditExpense = editTxModalKind === 'expense' && pm && pm.type === 'credit' && !editingTx?.creditBillKey;
       const box = document.getElementById('etx-credit-box');
       if (!box) return;
       box.classList.toggle('hidden', !isCreditExpense);
@@ -12960,7 +13019,7 @@ const filtered = state.budget.transactions
 
       const pm = getPaymentMethod(newMethodId);
       const txYM = newDate.slice(0, 7);
-      const isCreditExpense = newIsExpense && pm.type === 'credit';
+      const isCreditExpense = newIsExpense && pm.type === 'credit' && !tx.creditBillKey;
       const installments = isCreditExpense ? Math.max(1, Number(document.getElementById('etx-installments').value) || 1) : 1;
       const firstBillMonth = isCreditExpense
         ? (document.getElementById('etx-first-bill-month').value || addMonthsToYM(txYM, 1))
