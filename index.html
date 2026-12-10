@@ -31597,7 +31597,7 @@ const filtered = state.budget.transactions
       window.openRandomMemoryModal = function () {
         const all = getValidDailyEntries();
         if (all.length === 0) {
-          if (typeof showToast === 'function') showToast('아직 쌓인 데일리 일기가 없어요! 오늘 첫 기록을 남겨보세요 ✨');
+          if (typeof showToast === 'function') showToast('아직 쌓인 데일리 일기가 없어요! 오늘 첫 기록을 남겨보세요');
           return;
         }
 
@@ -31610,13 +31610,13 @@ const filtered = state.budget.transactions
           modal.innerHTML = `
             <div class="os-window w-full max-w-sm rounded-2xl p-5 space-y-4" onclick="event.stopPropagation()">
               <div class="flex items-center justify-between pb-2" style="border-bottom: 1px solid var(--line-subtle);">
-                <h3 class="text-sm sm:text-base font-bold">🎲 랜덤 추억 폴라로이드</h3>
+                <h3 class="text-sm sm:text-base font-bold">랜덤 추억 폴라로이드</h3>
                 <button type="button" onclick="document.getElementById('random-memory-modal').classList.add('hidden')" class="text-xs font-bold px-2 py-1">✕</button>
               </div>
               <div id="random-memory-card-slot"></div>
               <div class="grid grid-cols-2 gap-2">
-                <button type="button" onclick="openRandomMemoryModal()" class="py-2 rounded-xl cozy-btn text-xs font-bold">🔄 다른 추억 뽑기</button>
-                <button type="button" id="random-memory-jump-btn" class="py-2 rounded-xl cozy-btn accent-btn text-xs font-bold">📖 그날 일기 열기</button>
+                <button type="button" onclick="openRandomMemoryModal()" class="py-2 rounded-xl cozy-btn text-xs font-bold">다른 추억 뽑기</button>
+                <button type="button" id="random-memory-jump-btn" class="py-2 rounded-xl cozy-btn accent-btn text-xs font-bold">그날 일기 열기</button>
               </div>
             </div>
           `;
