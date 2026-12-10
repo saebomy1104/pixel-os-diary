@@ -106,11 +106,11 @@
       user-select: text !important;
     }
 
-    body.font-pixel {
-      font-family: 'Galmuri11', 'Pretendard', sans-serif;
+body.font-pixel {
+      font-family: 'Mona12ColorEmojiFixed', 'MonaS12Custom', 'Galmuri14Custom', 'Pretendard', sans-serif;
     }
     body.font-gothic {
-      font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, sans-serif;
+      font-family: 'Mona12ColorEmojiFixed', 'Pretendard', -apple-system, BlinkMacSystemFont, sans-serif;
     }
 
     /* 전체 볼드 계열 두께를 세미볼드(600)로 통일 */
@@ -19638,8 +19638,8 @@ const filtered = state.budget.transactions
         shownList.forEach(item => {
           const cMeta = getGourmetCategoryMeta(item.category);
           const isWish = item.pinKind === 'wish';
-          const popupHtml = `
-            <div style="min-width:165px; font-family:'Pretendard',sans-serif;">
+const popupHtml = `
+            <div style="min-width:165px; font-family:'Mona12ColorEmojiFixed',var(--active-system-font,'MonaS12Custom'),'Pretendard',sans-serif;">
               <div style="font-size:11px; font-weight:600; color:#736359;">${escapeHtml(cMeta.icon)} ${escapeHtml(cMeta.label)} ${isWish ? '(가고 싶은 곳)' : `(방문 ${item.visitCount || 1}회)`}</div>
               <div style="font-size:13px; font-weight:600; margin-top:2px;">${escapeHtml(item.name)}</div>
               <div style="font-size:11px; margin-top:3px;">🍴 ${escapeHtml(item.signatureMenu || item.targetMenu || '-')}</div>
@@ -31855,7 +31855,7 @@ const filtered = state.budget.transactions
             body.has-user-uploaded-font textarea,
             body.has-user-uploaded-font select,
             body.has-user-uploaded-font button {
-              font-family: '${activeFont.family}', 'Pretendard', sans-serif !important;
+              font-family: 'Mona12ColorEmojiFixed', '${activeFont.family}', 'Pretendard', sans-serif !important;
             }
           `;
         }
@@ -32004,20 +32004,42 @@ const filtered = state.budget.transactions
         if (typeof showToast === 'function') showToast('배경 사진이 삭제되고 기본 패턴으로 돌아왔습니다.');
       };
 
-      // ================= 2. 커스텀 폰트(.ttf / .otf / .woff2) 업로드 & 전환 =================
+// ================= 2. 커스텀 폰트(.ttf / .otf / .woff2) 업로드 · 구글 드라이브 동기화 & 전환 =================
+      const fontFetchInFlight = new Map();
+      let isSyncingCustomFonts = false;
+
       async function loadAndRegisterFontFromDB(fontMeta) {
-        if (!fontMeta || !fontMeta.id || loadedFontFaces.has(fontMeta.id)) return true;
-        try {
-          const buf = await idbGet('font_buf_' + fontMeta.id);
-          if (!buf) return false;
-          const face = new FontFace(fontMeta.family, buf);
-          const loaded = await face.load();
-          document.fonts.add(loaded);
-          loadedFontFaces.add(fontMeta.id);
-          return true;
-        } catch (e) {
-          return false;
-        }
+        if (!fontMeta || !fontMeta.id) return false;
+        if (loadedFontFaces.has(fontMeta.id)) return true;
+        if (fontFetchInFlight.has(fontMeta.id)) return fontFetchInFlight.get(fontMeta.id);
+
+        const job = (async () => {
+          try {
+            let buf = await idbGet('font_buf_' + fontMeta.id);
+
+            // 현재 기기 IndexedDB에 파일이 없으면 구글 드라이브에서 자동 다운로드 후 캐시
+            if (!buf && window.__cozyDriveSyncHelper && window.__cozyDriveSyncHelper.isReady()) {
+              buf = await window.__cozyDriveSyncHelper.downloadFontBuffer(fontMeta.driveId || '', fontMeta.id);
+              if (buf) {
+                await idbSet('font_buf_' + fontMeta.id, buf);
+              }
+            }
+
+            if (!buf) return false;
+            const face = new FontFace(fontMeta.family, buf.slice(0));
+            const loaded = await face.load();
+            document.fonts.add(loaded);
+            loadedFontFaces.add(fontMeta.id);
+            return true;
+          } catch (e) {
+            return false;
+          } finally {
+            fontFetchInFlight.delete(fontMeta.id);
+          }
+        })();
+
+        fontFetchInFlight.set(fontMeta.id, job);
+        return job;
       }
 
       async function applyActiveCustomFont() {
@@ -32036,6 +32058,39 @@ const filtered = state.budget.transactions
           document.body.classList.remove('has-user-uploaded-font');
         }
       }
+      window.applyActiveCustomFont = applyActiveCustomFont;
+
+      // 로컬에만 저장되어 아직 드라이브에 올라가지 않은 기존 폰트 자동 업로드
+      window.syncCustomFontsWithDrive = async function () {
+        if (isSyncingCustomFonts) return 0;
+        if (!window.__cozyDriveSyncHelper || !window.__cozyDriveSyncHelper.isReady()) return 0;
+
+        isSyncingCustomFonts = true;
+        let uploadedCount = 0;
+        try {
+          const look = ensureCustomLookState();
+          for (const fontMeta of look.uploadedFonts) {
+            if (!fontMeta || !fontMeta.id || fontMeta.driveId) continue;
+            const buf = await idbGet('font_buf_' + fontMeta.id);
+            if (!buf) continue;
+
+            const driveId = await window.__cozyDriveSyncHelper.uploadFontBuffer(buf.slice(0), fontMeta.id, fontMeta.name);
+            if (driveId) {
+              fontMeta.driveId = driveId;
+              uploadedCount++;
+            }
+          }
+
+          if (uploadedCount > 0) {
+            if (typeof saveState === 'function') saveState();
+            await window.__cozyDriveSyncHelper.pushThemeNow();
+            renderCustomFontControlsInSettings();
+          }
+        } finally {
+          isSyncingCustomFonts = false;
+        }
+        return uploadedCount;
+      };
 
       window.handleUserFontFileUpload = async function (files) {
         const file = files && files[0];
@@ -32050,7 +32105,7 @@ const filtered = state.budget.transactions
           const cleanLabel = file.name.replace(/\.(ttf|otf|woff2?)$/i, '').slice(0, 28);
 
           // 유효한 폰트인지 즉시 로드 테스트
-          const face = new FontFace(familyName, buffer);
+          const face = new FontFace(familyName, buffer.slice(0));
           const loaded = await face.load();
           document.fonts.add(loaded);
           loadedFontFaces.add(fontId);
@@ -32058,13 +32113,30 @@ const filtered = state.budget.transactions
           await idbSet('font_buf_' + fontId, buffer);
 
           const look = ensureCustomLookState();
-          look.uploadedFonts.push({ id: fontId, name: cleanLabel, family: familyName });
+          const fontEntry = { id: fontId, name: cleanLabel, family: familyName, driveId: '' };
+          look.uploadedFonts.push(fontEntry);
           look.activeCustomFontId = fontId;
 
           if (typeof saveState === 'function') saveState();
           await applyActiveCustomFont();
           renderCustomFontControlsInSettings();
-          if (typeof showToast === 'function') showToast(`🔤 '${cleanLabel}' 폰트가 적용되었습니다!`);
+
+          // 구글 드라이브 연결 시 즉시 백그라운드 업로드
+          if (window.__cozyDriveSyncHelper && window.__cozyDriveSyncHelper.isReady()) {
+            if (typeof showToast === 'function') showToast(`🔤 '${cleanLabel}' 적용 완료! 구글 드라이브에 업로드 중...`);
+            const driveId = await window.__cozyDriveSyncHelper.uploadFontBuffer(buffer.slice(0), fontId, cleanLabel);
+            if (driveId) {
+              fontEntry.driveId = driveId;
+              if (typeof saveState === 'function') saveState();
+              await window.__cozyDriveSyncHelper.pushThemeNow();
+              renderCustomFontControlsInSettings();
+              if (typeof showToast === 'function') showToast(`☁️ '${cleanLabel}' 폰트가 구글 드라이브에 동기화되었습니다!`);
+            } else if (typeof showToast === 'function') {
+              showToast(`🔤 '${cleanLabel}' 적용 완료 (드라이브 업로드는 다음 동기화 시 재시도됩니다)`);
+            }
+          } else if (typeof showToast === 'function') {
+            showToast(`🔤 '${cleanLabel}' 폰트가 적용되었습니다! (타 기기 동기화: 프로필 → 사진 드라이브 1회 연결)`);
+          }
         } catch (e) {
           if (typeof showToast === 'function') showToast('폰트 파일을 읽을 수 없습니다. 정상적인 TTF/OTF 파일인지 확인해 주세요.');
         }
@@ -32080,17 +32152,20 @@ const filtered = state.budget.transactions
 
       window.deleteUploadedFont = async function (fontId) {
         const look = ensureCustomLookState();
+        const target = look.uploadedFonts.find(f => f.id === fontId);
         look.uploadedFonts = look.uploadedFonts.filter(f => f.id !== fontId);
         if (look.activeCustomFontId === fontId) {
           look.activeCustomFontId = '';
         }
         await idbDel('font_buf_' + fontId);
+        if (target?.driveId && window.__cozyDriveSyncHelper) {
+          window.__cozyDriveSyncHelper.deleteFile(target.driveId);
+        }
         if (typeof saveState === 'function') saveState();
         await applyActiveCustomFont();
         renderCustomFontControlsInSettings();
         if (typeof showToast === 'function') showToast('업로드한 폰트가 삭제되었습니다.');
       };
-
       // ================= 3. 설정 모달 UI 주입 =================
       function renderCustomWallpaperControlsInSettings() {
         const patternGrid = document.getElementById('wallpaper-pattern-grid');
@@ -32192,7 +32267,7 @@ const filtered = state.budget.transactions
           return `
             <div class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold ${isAct ? 'accent-pill' : 'cozy-btn'}">
               <button type="button" onclick="activateUploadedFont('${esc(f.id)}')" class="truncate max-w-[150px]">
-                ${isAct ? '✓ ' : ''}${esc(f.name)}
+                ${isAct ? '✓ ' : ''}${esc(f.name)}${f.driveId ? ' ☁️' : ''}
               </button>
               <button type="button" onclick="event.stopPropagation(); deleteUploadedFont('${esc(f.id)}')"
                       class="opacity-65 hover:opacity-100 ml-1 text-[10px]" title="폰트 삭제">✕</button>
@@ -34672,6 +34747,8 @@ const filtered = state.budget.transactions
                 hydratePhotoRefsInMemory(state, () => scheduleUIRefresh(false));
                 if (currentFbUser && initialSyncReady) {
                   await migrateLocalCozyMediaToDrive();
+if (typeof window.syncCustomFontsWithDrive === 'function') await window.syncCustomFontsWithDrive();
+                  if (typeof window.applyActiveCustomFont === 'function') await window.applyActiveCustomFont();
                 }
                 if (typeof showToast === 'function') {
                   showToast('☁️ 구글 드라이브 사진 자동 연장이 연결되었습니다! (PC·모바일 자동 적용)');
@@ -34686,6 +34763,123 @@ const filtered = state.budget.transactions
         });
 
         codeClient.requestCode();
+      };
+
+// 커스텀 폰트 등 바이너리 파일의 구글 드라이브(appDataFolder) 공용 동기화 헬퍼
+      window.__cozyDriveSyncHelper = {
+        isReady: () => Boolean(driveRefreshToken || (driveAccessToken && Date.now() < driveAccessExpiresAt - 60000)),
+
+        uploadFontBuffer: async (buffer, fontId, origName = '') => {
+          if (!buffer || !fontId) return '';
+          let token = await ensureValidDriveAccessToken(false);
+          if (!token) return '';
+
+          const safeFileName = `cozy_font_${fontId}.bin`;
+          const blob = new Blob([buffer], { type: 'application/octet-stream' });
+
+          const doUpload = async (bearer) => {
+            const metadata = {
+              name: safeFileName,
+              parents: ['appDataFolder'],
+              description: origName ? `Pixel OS Custom Font: ${origName}` : 'Pixel OS Custom Font'
+            };
+            const form = new FormData();
+            form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+            form.append('file', blob);
+            return fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${bearer}` },
+              body: form
+            });
+          };
+
+          try {
+            let res = await doUpload(token);
+            if (res.status === 401) {
+              token = await ensureValidDriveAccessToken(true);
+              if (!token) return '';
+              res = await doUpload(token);
+            }
+            if (!res.ok) return '';
+            const data = await res.json();
+            return data?.id || '';
+          } catch (e) {
+            console.error('[Drive Font Upload Error]', e);
+            return '';
+          }
+        },
+
+        downloadFontBuffer: async (driveId, fontId) => {
+          let token = await ensureValidDriveAccessToken(false);
+          if (!token) return null;
+
+          let fileId = String(driveId || '').trim();
+          const doFetch = (url, bearer) => fetch(url, {
+            headers: { Authorization: `Bearer ${bearer}` }
+          });
+
+          try {
+            if (!fileId && fontId) {
+              const q = encodeURIComponent(`name='cozy_font_${fontId}.bin' and trashed=false`);
+              const searchUrl = `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${q}&fields=files(id)&pageSize=1`;
+              let sRes = await doFetch(searchUrl, token);
+              if (sRes.status === 401) {
+                token = await ensureValidDriveAccessToken(true);
+                if (!token) return null;
+                sRes = await doFetch(searchUrl, token);
+              }
+              if (sRes.ok) {
+                const sData = await sRes.json();
+                fileId = sData?.files?.[0]?.id || '';
+              }
+            }
+            if (!fileId) return null;
+
+            const dlUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+            let res = await doFetch(dlUrl, token);
+            if (res.status === 401) {
+              token = await ensureValidDriveAccessToken(true);
+              if (!token) return null;
+              res = await doFetch(dlUrl, token);
+            }
+            if (!res.ok) return null;
+            return await res.arrayBuffer();
+          } catch (e) {
+            console.error('[Drive Font Download Error]', e);
+            return null;
+          }
+        },
+
+        deleteFile: async (driveId) => {
+          if (!driveId) return false;
+          let token = await ensureValidDriveAccessToken(false);
+          if (!token) return false;
+          const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveId)}`;
+          try {
+            let res = await fetch(url, {
+              method: 'DELETE',
+              headers: { Authorization: `Bearer ${token}` }
+            });
+            if (res.status === 401) {
+              token = await ensureValidDriveAccessToken(true);
+              if (!token) return false;
+              res = await fetch(url, {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${token}` }
+              });
+            }
+            return res.ok || res.status === 404;
+          } catch (e) {
+            return false;
+          }
+        },
+
+        pushThemeNow: async () => {
+          if (!fbDb || !currentFbUser || isApplyingRemote || !initialSyncReady) return;
+          userInteracted = true;
+          if (pushTimer) clearTimeout(pushTimer);
+          await pushChangedModulesToFirestore(false, false);
+        }
       };
 
       // ---------------- 4. 네이티브 cozymedia: IndexedDB 사진 원본 자동 추출기 ----------------
@@ -35369,8 +35563,14 @@ const filtered = state.budget.transactions
         if (!currentFbUser) return;
         initialSyncReady = true;
         if (driveRefreshToken) await ensureValidDriveAccessToken(false);
+if (typeof window.syncCustomFontsWithDrive === 'function') {
+          await window.syncCustomFontsWithDrive();
+        }
         await pushChangedModulesToFirestore(true, false);
         hydratePhotoRefsInMemory(state, () => scheduleUIRefresh(false));
+if (typeof window.applyActiveCustomFont === 'function') {
+          await window.applyActiveCustomFont();
+        }
         if (typeof showToast === 'function') {
           showToast('⚡ 전체 기록과 구글 드라이브 사진 동기화를 완료했습니다!');
         }
@@ -35396,6 +35596,8 @@ const filtered = state.budget.transactions
                 if (tok) {
                   hydratePhotoRefsInMemory(state, () => scheduleUIRefresh(false));
                   migrateLocalCozyMediaToDrive();
+if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFontsWithDrive();
+                  if (typeof window.applyActiveCustomFont === 'function') window.applyActiveCustomFont();
                 }
               });
             } else if (!cloudRt && driveRefreshToken) {
@@ -35476,7 +35678,11 @@ const filtered = state.budget.transactions
               await pushChangedModulesToFirestore(true, false);
             }
             // 기존 cozymedia: 사진이 이 기기에 남아있다면 자동으로 드라이브에 올려서 다른 기기와 공유
-            setTimeout(() => migrateLocalCozyMediaToDrive(), 450);
+            setTimeout(() => {
+              migrateLocalCozyMediaToDrive();
+              if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFontsWithDrive();
+              if (typeof window.applyActiveCustomFont === 'function') window.applyActiveCustomFont();
+            }, 450);
           }
         }, (err) => {
           console.error('[Firestore Listener Error]', err);
@@ -38274,41 +38480,45 @@ const filtered = state.budget.transactions
     })();
 
 
-// ==================== [통합 폰트·아이콘 패치 v2] 무료 폰트 16종(페이퍼로지·나눔네오·다꾸·픽셀) & 볼드 두께 조절 & 아이콘 잘림 해제 ====================
+// ==================== [통합 폰트·아이콘 패치 v3] 모나S 12 기본 + 무료 폰트 20종 + 모나12 컬러 이모지 전역 고정 ====================
     (function applyExpandedFreeFontLibraryPatch() {
-      // 이전 버전 패널·스타일이 남아있다면 깔끔하게 정리
       document.getElementById('pixel-readability-and-icon-patch-style')?.remove();
       document.getElementById('pixel-font-customizer-panel')?.remove();
+      document.getElementById('expanded-font-library-patch-style')?.remove();
 
       const FONT_CATEGORIES = [
-        { id: 'clean', label: '✨ 깔끔·모던' },
-        { id: 'cute',  label: '🧸 귀여운·다꾸' },
         { id: 'pixel', label: '👾 픽셀·도트' },
+        { id: 'cute',  label: '🧸 귀여운·다꾸' },
+        { id: 'clean', label: '✨ 깔끔·모던' },
         { id: 'all',   label: '전체보기' }
       ];
 
       const FONT_LIBRARY = [
-        // 1. 깔끔 · 모던
+        // 1. 픽셀 · 레트로 도트 (가장 첫 기본폰트: 모나S 12)
+        { id: 'monas12',       cat: 'pixel', name: '모나S 12',                desc: '기본 · 일자 획 깔끔한 12px 픽셀체', family: "'MonaS12Custom'",        multiWeight: true },
+        { id: 'pixelfull13',   cat: 'pixel', name: '픽셀꽉찬체13',            desc: '꽉 차고 또렷한 13px 픽셀 도트',      family: "'PixelFull13'",          multiWeight: false },
+        { id: 'galmuri14',     cat: 'pixel', name: '갈무리14',                desc: '정통 14px 픽셀 도트',                family: "'Galmuri14Custom'",      multiWeight: false },
+        { id: 'neodunggeunmo', cat: 'pixel', name: 'Neo둥근모 Pro',           desc: '받침 뭉침 없는 깔끔 도트',           family: "'NeoDunggeunGothicPro'", multiWeight: false },
+        { id: 'pfstardust',    cat: 'pixel', name: 'PF스타더스트 3.0',        desc: '단정한 다꾸 감성 도트',              family: "'PfStardust30'",         multiWeight: false },
+        { id: 'dunggeunmo',    cat: 'pixel', name: '둥근모꼴',                desc: '시원한 레트로 PC 도트',              family: "'DungGeunMo'",           multiWeight: false },
+
+        // 2. 귀여운 · 다꾸 · 손글씨
+        { id: 'schoolsafetydiary', cat: 'cute', name: '학교안심 그림일기',         desc: '아기자기 그림일기 감성 손글씨', family: "'SchoolSafetyPictureDiary'", multiWeight: false },
+        { id: 'doolgimayo',        cat: 'cute', name: '둘기마요고딕',              desc: '귀엽고 또박또박한 손글씨 고딕', family: "'DoolgiMayoGothic'",         multiWeight: false },
+        { id: 'ongleipeunbyeol',   cat: 'cute', name: '온글잎 은별',               desc: '부드럽고 단정한 다꾸 손글씨',   family: "'OngleipEunbyeol'",          multiWeight: false },
+        { id: 'sejongbaragi',      cat: 'cute', name: '그리운 세종대왕바라기 김채은', desc: '정성스럽고 예쁜 한글 손글씨',   family: "'GriunSejongBaragi'",        multiWeight: false },
+        { id: 'omyu',              cat: 'cute', name: '오뮤 다예쁨체',             desc: '동글동글 다꾸 인기 손글씨',     family: "'OmyuPretty'",               multiWeight: false },
+        { id: 'cafe24air',         cat: 'cute', name: '카페24 써라운드에어',       desc: '가볍고 산뜻한 동글 라운드',     family: "'Cafe24SsurroundAir'",       multiWeight: false },
+        { id: 'leeseoyun',         cat: 'cute', name: '이서윤체',                  desc: '몽글몽글 감성 일기 손글씨',     family: "'LeeSeoyun'",                multiWeight: false },
+        { id: 'parkdahyun',        cat: 'cute', name: '온글잎 박다현체',           desc: '아기자기하고 귀여운 손글씨',    family: "'OwnglyphParkDaHyun'",       multiWeight: false },
+        { id: 'corncorn',          cat: 'cute', name: '온글잎 콘콘체',             desc: '옥수수알처럼 통통한 다꾸체',    family: "'OwnglyphCorncorn'",         multiWeight: false },
+
+        // 3. 깔끔 · 모던
         { id: 'paperlogy',     cat: 'clean', name: '페이퍼로지',          desc: '둥글고 트렌디한 인기 고딕', family: "'Paperlogy'",            multiWeight: true },
         { id: 'nanumneo',      cat: 'clean', name: '나눔스퀘어 네오',     desc: '산뜻하고 반듯한 네오 고딕', family: "'NanumSquareNeoCustom'", multiWeight: true },
         { id: 'pretendard',    cat: 'clean', name: '프리텐다드',          desc: '단정한 표준 깔끔 고딕',     family: "'Pretendard'",           multiWeight: true },
         { id: 'suite',         cat: 'clean', name: '스위트 (SUITE)',      desc: '부드럽고 세련된 UI 고딕',   family: "'SuiteCustom'",          multiWeight: true },
-        { id: 'gowundodum',    cat: 'clean', name: '고운돋움',            desc: '차분하고 다정한 감성 돋움', family: "'GowunDodum'",           multiWeight: false },
-
-        // 2. 귀여운 · 다꾸 · 손글씨
-        { id: 'omyu',          cat: 'cute',  name: '오뮤 다예쁨체',       desc: '동글동글 다꾸 인기 1순위',  family: "'OmyuPretty'",           multiWeight: false },
-        { id: 'cafe24air',     cat: 'cute',  name: '카페24 써라운드에어', desc: '가볍고 산뜻한 동글 라운드', family: "'Cafe24SsurroundAir'",   multiWeight: false },
-        { id: 'leeseoyun',     cat: 'cute',  name: '이서윤체',            desc: '몽글몽글 감성 일기 손글씨', family: "'LeeSeoyun'",            multiWeight: false },
-        { id: 'parkdahyun',    cat: 'cute',  name: '온글잎 박다현체',     desc: '아기자기하고 귀여운 손글씨', family: "'OwnglyphParkDaHyun'",  multiWeight: false },
-        { id: 'corncorn',      cat: 'cute',  name: '온글잎 콘콘체',       desc: '옥수수알처럼 통통한 다꾸체', family: "'OwnglyphCorncorn'",    multiWeight: false },
-        { id: 'cookierun',     cat: 'cute',  name: '쿠키런',              desc: '통통 튀는 발랄한 포인트체', family: "'CookieRunCustom'",      multiWeight: false },
-
-        // 3. 픽셀 · 레트로 도트
-        { id: 'galmuri11',     cat: 'pixel', name: '갈무리11',            desc: '기본 정통 픽셀 도트',       family: "'Galmuri11'",            multiWeight: false },
-        { id: 'neodunggeunmo', cat: 'pixel', name: 'Neo둥근모 Pro',       desc: '받침 뭉침 없는 깔끔 도트',  family: "'NeoDunggeunGothicPro'", multiWeight: false },
-        { id: 'pfstardust',    cat: 'pixel', name: 'PF스타더스트 3.0',    desc: '단정한 다꾸 감성 도트',     family: "'PfStardust30'",         multiWeight: false },
-        { id: 'mulmaru',       cat: 'pixel', name: '물마루',              desc: '동글동글 부드러운 도트',    family: "'Mulmaru'",              multiWeight: false },
-        { id: 'dunggeunmo',    cat: 'pixel', name: '둥근모꼴',            desc: '시원한 레트로 PC 도트',     family: "'DungGeunMo'",           multiWeight: false }
+        { id: 'gowundodum',    cat: 'clean', name: '고운돋움',            desc: '차분하고 다정한 감성 돋움', family: "'GowunDodum'",           multiWeight: false }
       ];
 
       const BOLD_MODES = [
@@ -38322,15 +38532,13 @@ const filtered = state.budget.transactions
 
       function ensureFontSettings() {
         if (!state || !state.settings) {
-          return { fontFamilyId: 'galmuri11', pixelBoldMode: 'medium' };
+          return { fontFamilyId: 'monas12', pixelBoldMode: 'medium' };
         }
         if (!FONT_LIBRARY.some(f => f.id === state.settings.fontFamilyId)) {
           if (state.settings.font === 'gothic') {
             state.settings.fontFamilyId = 'pretendard';
-          } else if (state.settings.pixelFontId && FONT_LIBRARY.some(f => f.id === state.settings.pixelFontId)) {
-            state.settings.fontFamilyId = state.settings.pixelFontId;
           } else {
-            state.settings.fontFamilyId = 'galmuri11';
+            state.settings.fontFamilyId = 'monas12';
           }
         }
         if (!BOLD_MODES.some(m => m.id === state.settings.pixelBoldMode)) {
@@ -38339,12 +38547,134 @@ const filtered = state.budget.transactions
         return state.settings;
       }
 
-      // 1) 16종 웹폰트(@font-face) + 바탕화면 아이콘 말줄임 해제 + 볼드 두께 제어 CSS 주입
+      // 1) 20종 웹폰트 + 모나12 컬러 이모지 전역 고정(@font-face) + 아이콘 잘림 해제 + 볼드 두께 제어 CSS 주입
       function injectFontLibraryStyles() {
         if (document.getElementById('expanded-font-library-patch-style')) return;
         const st = document.createElement('style');
         st.id = 'expanded-font-library-patch-style';
         st.textContent = `
+          /* --- 모나12 컬러 이모지 전역 고정 (이모지 유니코드 영역만 매칭, 숫자·한글·UI기호 ✓✕✎★☆ 제외) --- */
+          @font-face {
+            font-family: 'Mona12ColorEmojiFixed';
+            src: url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/Mona12ColorEmoji.woff2') format('woff2'),
+                 url('https://cdn.jsdelivr.net/gh/projectnoonnu/2603-1@1.0/Mona12ColorEmoji.woff2') format('woff2');
+            font-weight: 100 900;
+            font-style: normal;
+            font-display: swap;
+            unicode-range:
+              U+1F000-1FAFF,
+              U+231A-231B, U+2328, U+23CF, U+23E9-23F3, U+23F8-23FA,
+              U+2600-2604, U+2607-26FF,
+              U+2702-270D, U+270F, U+2712, U+2714, U+2716, U+271D, U+2721, U+2728, U+2733-2734, U+2744, U+2747, U+274C, U+274E, U+2753-2755, U+2757, U+2763-2764, U+2795-2797, U+27A1, U+27B0, U+27BF,
+              U+2934-2935, U+2B05-2B07, U+2B1B-2B1C, U+2B50, U+2B55,
+              U+3030, U+303D, U+3297, U+3299,
+              U+FE0F, U+200D;
+          }
+
+          /* --- 픽셀 · 도트 폰트 --- */
+          @font-face {
+            font-family: 'MonaS12Custom';
+            src: url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12TextKR.woff2') format('woff2'),
+                 url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12.woff2') format('woff2');
+            font-weight: 400; font-style: normal; font-display: swap;
+          }
+          @font-face {
+            font-family: 'MonaS12Custom';
+            src: url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12TextKR.woff2') format('woff2'),
+                 url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12.woff2') format('woff2');
+            font-weight: 500; font-style: normal; font-display: swap;
+          }
+          @font-face {
+            font-family: 'MonaS12Custom';
+            src: url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12TextKR-Bold.woff2') format('woff2'),
+                 url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12-Bold.woff2') format('woff2');
+            font-weight: 600; font-style: normal; font-display: swap;
+          }
+          @font-face {
+            font-family: 'MonaS12Custom';
+            src: url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12TextKR-Bold.woff2') format('woff2'),
+                 url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12-Bold.woff2') format('woff2');
+            font-weight: 700; font-style: normal; font-display: swap;
+          }
+          @font-face {
+            font-family: 'MonaS12Custom';
+            src: url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12TextKR-Bold.woff2') format('woff2'),
+                 url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12-Bold.woff2') format('woff2');
+            font-weight: 800; font-style: normal; font-display: swap;
+          }
+          @font-face {
+            font-family: 'PixelFull13';
+            src: url('https://cdn.jsdelivr.net/gh/Project-Noonnu/2612021131@13/13/PixelKkwakchan13.woff2') format('woff2');
+            font-weight: normal; font-style: normal; font-display: swap;
+          }
+          @font-face {
+            font-family: 'Galmuri14Custom';
+            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/2506-1@1.0/Galmuri14.woff2') format('woff2');
+            font-weight: normal; font-style: normal; font-display: swap;
+          }
+          @font-face {
+            font-family: 'NeoDunggeunGothicPro';
+            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_2302@1.0/NeoDunggeunmoPro-Regular.woff2') format('woff2');
+            font-weight: normal; font-style: normal; font-display: swap;
+          }
+          @font-face {
+            font-family: 'PfStardust30';
+            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/2506-1@1.0/PFStardust.woff2') format('woff2');
+            font-weight: normal; font-style: normal; font-display: swap;
+          }
+          @font-face {
+            font-family: 'DungGeunMo';
+            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_six@1.2/DungGeunMo.woff') format('woff');
+            font-weight: normal; font-style: normal; font-display: swap;
+          }
+
+          /* --- 귀여운 · 다꾸 · 손글씨 폰트 --- */
+          @font-face {
+            font-family: 'SchoolSafetyPictureDiary';
+            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/2408-5@1.0/HakgyoansimGeurimilgiTTF-R.woff2') format('woff2');
+            font-weight: normal; font-style: normal; font-display: swap;
+          }
+          @font-face {
+            font-family: 'DoolgiMayoGothic';
+            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_2302@1.1/Dovemayo_gothic.woff2') format('woff2');
+            font-weight: normal; font-style: normal; font-display: swap;
+          }
+          @font-face {
+            font-family: 'OngleipEunbyeol';
+            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/2405-2@1.0/Ownglyph_eunbyul21-Rg.woff2') format('woff2');
+            font-weight: normal; font-style: normal; font-display: swap; size-adjust: 108%;
+          }
+          @font-face {
+            font-family: 'GriunSejongBaragi';
+            src: url('https://cdn.jsdelivr.net/gh/Project-Noonnu/2609271756@griun-sejongbaragikimchaeeun-rg/griun-sejongbaragikimchaeeun-rg/Griun_SejongBaragiKimChaeeun-Rg.woff2') format('woff2');
+            font-weight: 400; font-style: normal; font-display: swap;
+          }
+          @font-face {
+            font-family: 'OmyuPretty';
+            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_2304-01@1.0/omyu_pretty.woff2') format('woff2');
+            font-weight: normal; font-style: normal; font-display: swap; size-adjust: 105%;
+          }
+          @font-face {
+            font-family: 'Cafe24SsurroundAir';
+            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_2105_2@1.0/Cafe24SsurroundAir.woff') format('woff');
+            font-weight: normal; font-style: normal; font-display: swap;
+          }
+          @font-face {
+            font-family: 'LeeSeoyun';
+            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_2202-2@1.0/LeeSeoyun.woff') format('woff');
+            font-weight: normal; font-style: normal; font-display: swap; size-adjust: 105%;
+          }
+          @font-face {
+            font-family: 'OwnglyphParkDaHyun';
+            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/2411-3@1.0/Ownglyph_ParkDaHyun.woff2') format('woff2');
+            font-weight: normal; font-style: normal; font-display: swap; size-adjust: 110%;
+          }
+          @font-face {
+            font-family: 'OwnglyphCorncorn';
+            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/2412-1@1.0/Ownglyph_corncorn-Rg.woff2') format('woff2');
+            font-weight: normal; font-style: normal; font-display: swap; size-adjust: 104%;
+          }
+
           /* --- 깔끔·모던 멀티 웨이트 폰트 --- */
           @font-face {
             font-family: 'Paperlogy';
@@ -38440,60 +38770,6 @@ const filtered = state.budget.transactions
             font-weight: normal; font-style: normal; font-display: swap;
           }
 
-          /* --- 귀여운 · 다꾸 · 손글씨 폰트 --- */
-          @font-face {
-            font-family: 'OmyuPretty';
-            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_2304-01@1.0/omyu_pretty.woff2') format('woff2');
-            font-weight: normal; font-style: normal; font-display: swap; size-adjust: 105%;
-          }
-          @font-face {
-            font-family: 'Cafe24SsurroundAir';
-            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_2105_2@1.0/Cafe24SsurroundAir.woff') format('woff');
-            font-weight: normal; font-style: normal; font-display: swap;
-          }
-          @font-face {
-            font-family: 'LeeSeoyun';
-            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_2202-2@1.0/LeeSeoyun.woff') format('woff');
-            font-weight: normal; font-style: normal; font-display: swap; size-adjust: 105%;
-          }
-          @font-face {
-            font-family: 'OwnglyphParkDaHyun';
-            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/2411-3@1.0/Ownglyph_ParkDaHyun.woff2') format('woff2');
-            font-weight: normal; font-style: normal; font-display: swap; size-adjust: 110%;
-          }
-          @font-face {
-            font-family: 'OwnglyphCorncorn';
-            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/2412-1@1.0/Ownglyph_corncorn-Rg.woff2') format('woff2');
-            font-weight: normal; font-style: normal; font-display: swap; size-adjust: 104%;
-          }
-          @font-face {
-            font-family: 'CookieRunCustom';
-            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_2001@1.1/CookieRun-Regular.woff') format('woff');
-            font-weight: normal; font-style: normal; font-display: swap;
-          }
-
-          /* --- 픽셀 · 도트 폰트 --- */
-          @font-face {
-            font-family: 'NeoDunggeunGothicPro';
-            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_2302@1.0/NeoDunggeunmoPro-Regular.woff2') format('woff2');
-            font-weight: normal; font-style: normal; font-display: swap;
-          }
-          @font-face {
-            font-family: 'PfStardust30';
-            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/2506-1@1.0/PFStardust.woff2') format('woff2');
-            font-weight: normal; font-style: normal; font-display: swap;
-          }
-          @font-face {
-            font-family: 'Mulmaru';
-            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/2601-4@1.1/Mulmaru.woff2') format('woff2');
-            font-weight: normal; font-style: normal; font-display: swap;
-          }
-          @font-face {
-            font-family: 'DungGeunMo';
-            src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_six@1.2/DungGeunMo.woff') format('woff');
-            font-weight: normal; font-style: normal; font-display: swap;
-          }
-
           /* 1. 바탕화면 앱 아이콘 이름 '...' 말줄임 완전 해제 */
           #desktop-icons-layer > [id^="desk-icon-"] {
             overflow: visible !important;
@@ -38525,16 +38801,19 @@ const filtered = state.budget.transactions
             }
           }
 
-          /* 2. 선택한 무료 폰트 전역 적용 (직접 업로드한 TTF/OTF 사용 중일 때는 제외) */
+          /* 2. 모나12 컬러 이모지 최우선 고정 + 선택한 무료 폰트 전역 적용 */
           html body:not(.has-user-uploaded-font),
           html body:not(.has-user-uploaded-font) input,
           html body:not(.has-user-uploaded-font) textarea,
           html body:not(.has-user-uploaded-font) select,
           html body:not(.has-user-uploaded-font) button {
-            font-family: var(--active-system-font, 'Galmuri11'), 'Pretendard', sans-serif;
+            font-family: 'Mona12ColorEmojiFixed', var(--active-system-font, 'MonaS12Custom'), 'Pretendard', sans-serif;
+          }
+          .leaflet-container {
+            font-family: 'Mona12ColorEmojiFixed', var(--active-system-font, 'MonaS12Custom'), 'Pretendard', sans-serif !important;
           }
 
-          /* 3-A. 멀티 웨이트 폰트(페이퍼로지·나눔네오·프리텐다드·스위트) 정식 볼드 굵기 제어 */
+          /* 3-A. 멀티 웨이트 폰트(모나S 12·페이퍼로지·나눔네오·프리텐다드·스위트) 정식 볼드 굵기 제어 */
           html body.cozy-multiweight-font:not(.has-user-uploaded-font) :is(.font-bold, .font-extrabold, .font-semibold, b, strong) {
             font-weight: var(--cozy-bold-weight, 600) !important;
             font-synthesis: none !important;
@@ -38560,7 +38839,7 @@ const filtered = state.budget.transactions
         document.head.appendChild(st);
       }
 
-      // 2) 선택된 폰트와 볼드 두께를 즉시 화면에 반영 (Firebase 실시간 테마 동기화 호환)
+      // 2) 선택된 폰트와 볼드 두께를 즉시 화면에 반영
       window.applySystemFontLibrary = function () {
         injectFontLibraryStyles();
         const s = ensureFontSettings();
@@ -38598,7 +38877,6 @@ const filtered = state.budget.transactions
         s.font = fontObj.cat === 'pixel' ? 'pixel' : 'gothic';
         if (fontObj.cat === 'pixel') s.pixelFontId = fontObj.id;
 
-        // 직접 업로드한 폰트가 켜져 있었다면 자동 해제
         if (state.customLook && state.customLook.activeCustomFontId) {
           state.customLook.activeCustomFontId = '';
         }
@@ -38608,7 +38886,6 @@ const filtered = state.budget.transactions
         saveState();
         renderSystemFontLibraryPanel();
 
-        // 업로드 폰트 칩 활성 표시도 함께 갱신
         const uploadBox = document.getElementById('custom-font-upload-box');
         if (uploadBox && typeof window.activateUploadedFont === 'function') {
           uploadBox.querySelectorAll('.accent-pill').forEach(el => {
@@ -38636,7 +38913,6 @@ const filtered = state.budget.transactions
 
         window.applySystemFontLibrary();
 
-        // 기존 2버튼(갈무리/프리텐다드) 바는 숨기고 통합 16종 폰트 보드로 대체
         legacyTwoBtnGrid.style.display = 'none';
 
         let panel = document.getElementById('expanded-font-library-panel');
@@ -38652,7 +38928,7 @@ const filtered = state.budget.transactions
         const hasUploadedFont = Boolean(state.customLook?.activeCustomFontId);
 
         if (!activeCategoryTab) {
-          activeCategoryTab = activeFont.cat || 'clean';
+          activeCategoryTab = activeFont.cat || 'pixel';
         }
 
         const catTabsHTML = FONT_CATEGORIES.map(c => {
@@ -38677,7 +38953,7 @@ const filtered = state.budget.transactions
           return `
             <button type="button" onclick="selectBuiltinSystemFont('${f.id}')"
                     class="p-2.5 rounded-xl text-left transition-all"
-                    style="font-family: ${f.family}, 'Pretendard', sans-serif; background-color: ${isSelected ? 'var(--accent-soft)' : 'var(--paper-card)'}; border: 1px solid ${isSelected ? 'var(--accent)' : 'var(--border-soft)'};">
+                    style="font-family: 'Mona12ColorEmojiFixed', ${f.family}, 'Pretendard', sans-serif; background-color: ${isSelected ? 'var(--accent-soft)' : 'var(--paper-card)'}; border: 1px solid ${isSelected ? 'var(--accent)' : 'var(--border-soft)'};">
               <div class="flex items-center justify-between gap-1">
                 <span class="text-xs sm:text-sm font-bold truncate">${f.name}</span>
                 ${isSelected ? `<span class="text-[9.5px] px-1.5 py-0.5 rounded-full accent-pill font-bold shrink-0">적용중</span>` : ''}
@@ -38713,14 +38989,14 @@ const filtered = state.budget.transactions
           <div class="pt-2.5 space-y-2" style="border-top: 1px solid var(--line-subtle);">
             <div class="flex items-center justify-between gap-2">
               <p class="text-xs font-bold" style="color: var(--ink-mid);">⚖️ 제목 · 볼드 글씨 두께 조절</p>
-              <span class="text-[10.5px]" style="color: var(--ink-soft);">모든 무료 폰트에 적용</span>
+              <span class="text-[10.5px]" style="color: var(--ink-soft);">이모지: 모나12 컬러 이모지 고정 ✨</span>
             </div>
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
               ${boldButtonsHTML}
             </div>
             <div class="p-2.5 rounded-xl cozy-card space-y-0.5">
-              <p class="text-xs sm:text-sm font-bold">🍳 소세지 야채볶음 · 오늘의 다꾸 일기장 (제목 두께 미리보기)</p>
-              <p class="text-[11px] sm:text-xs font-normal" style="color: var(--ink-mid);">야채+소세지 넣고 볶다가 양념 다 넣기 · 2026.12.03 (본문 미리보기)</p>
+              <p class="text-xs sm:text-sm font-bold">🍳☕🎀 오늘의 다꾸 일기장 · 이모지 & 제목 미리보기 ✨</p>
+              <p class="text-[11px] sm:text-xs font-normal" style="color: var(--ink-mid);">📅 일정 정리하고 🍰 디저트 먹기 · 2026.12.10 (본문 미리보기)</p>
             </div>
           </div>
         `;
@@ -38744,7 +39020,7 @@ const filtered = state.budget.transactions
           if (fontType === 'gothic' && FONT_LIBRARY.find(f => f.id === s.fontFamilyId)?.cat === 'pixel') {
             s.fontFamilyId = 'pretendard';
           } else if (fontType === 'pixel' && FONT_LIBRARY.find(f => f.id === s.fontFamilyId)?.cat !== 'pixel') {
-            s.fontFamilyId = s.pixelFontId || 'galmuri11';
+            s.fontFamilyId = s.pixelFontId || 'monas12';
           }
           const ret = origSetFont.apply(this, arguments);
           window.applySystemFontLibrary();
