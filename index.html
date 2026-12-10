@@ -38480,7 +38480,7 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
     })();
 
 
-// ==================== [통합 폰트·아이콘 패치 v4] 모나S 12 세로 정중앙 자동 보정 + 높낮이 미세 조절 + 모나12 이모지 고정 ====================
+// ==================== [통합 폰트·아이콘 패치 v5] 본문/제목 두께 개별 조절 + 모나S 12 중앙·굵기 보정 + 모나12 이모지 고정 ====================
     (function applyExpandedFreeFontLibraryPatch() {
       document.getElementById('pixel-readability-and-icon-patch-style')?.remove();
       document.getElementById('pixel-font-customizer-panel')?.remove();
@@ -38495,7 +38495,6 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
         { id: 'all',   label: '전체보기' }
       ];
 
-      // baseMid: 폰트별 기본 세로 중심선 보정값 (모나S 12는 기본적으로 정중앙에 오도록 46으로 자동 보정)
       const FONT_LIBRARY = [
         // 1. 픽셀 · 레트로 도트 (기본 1순위: 모나S 12)
         { id: 'monas12',       cat: 'pixel', name: '모나S 12',                desc: '기본 · 일자 획 깔끔한 12px 픽셀체', family: "'MonaS12Custom'",        multiWeight: false, baseMid: 46 },
@@ -38524,11 +38523,20 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
         { id: 'gowundodum',    cat: 'clean', name: '고운돋움',            desc: '차분하고 다정한 감성 돋움', family: "'GowunDodum'",           multiWeight: false, baseMid: null }
       ];
 
+      // 본문(일반 글씨) 4단계 두께
+      const BODY_MODES = [
+        { id: 'normal', label: '얇게 (기본)', weight: 400, shadow: 'none',                                             tracking: '0em' },
+        { id: 'soft',   label: '약간 진하게', weight: 500, shadow: '0.28px 0 0 currentColor',                          tracking: '0.008em' },
+        { id: 'medium', label: '중간 (또렷)', weight: 600, shadow: '0.45px 0 0 currentColor, 0 0.15px 0 currentColor', tracking: '0.012em' },
+        { id: 'heavy',  label: '두껍게',      weight: 700, shadow: 'none',                                             tracking: '0em' }
+      ];
+
+      // 제목·볼드 글씨 4단계 두께
       const BOLD_MODES = [
-        { id: 'light',  label: '얇게 (담백)',  weight: 500, shadow: 'none',                                            clockExtra: '0 0 0 transparent',       tracking: '0em' },
-        { id: 'medium', label: '중간 (추천)',  weight: 600, shadow: '0.42px 0 0 currentColor',                         clockExtra: '0.42px 0 0 currentColor', tracking: '0.012em' },
-        { id: 'strong', label: '조금 진하게',  weight: 700, shadow: '0.55px 0 0 currentColor, 0 0.2px 0 currentColor', clockExtra: '0.55px 0 0 currentColor', tracking: '0.015em' },
-        { id: 'heavy',  label: '두껍게',       weight: 800, shadow: 'none',                                            clockExtra: '0 0 0 transparent',       tracking: '0em' }
+        { id: 'light',  label: '얇게 (담백)', weight: 500, shadow: 'none',                                            clockExtra: '0 0 0 transparent',       tracking: '0em' },
+        { id: 'medium', label: '중간 (추천)', weight: 600, shadow: '0.42px 0 0 currentColor',                         clockExtra: '0.42px 0 0 currentColor', tracking: '0.012em' },
+        { id: 'strong', label: '조금 진하게', weight: 700, shadow: '0.55px 0 0 currentColor, 0 0.2px 0 currentColor', clockExtra: '0.55px 0 0 currentColor', tracking: '0.015em' },
+        { id: 'heavy',  label: '두껍게',      weight: 800, shadow: 'none',                                            clockExtra: '0 0 0 transparent',       tracking: '0em' }
       ];
 
       let activeCategoryTab = '';
@@ -38536,7 +38544,7 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
 
       function ensureFontSettings() {
         if (!state || !state.settings) {
-          return { fontFamilyId: 'monas12', pixelBoldMode: 'medium', fontVerticalOffset: 0 };
+          return { fontFamilyId: 'monas12', bodyWeightMode: 'normal', pixelBoldMode: 'medium', fontVerticalOffset: 0 };
         }
         if (!FONT_LIBRARY.some(f => f.id === state.settings.fontFamilyId)) {
           if (state.settings.font === 'gothic') {
@@ -38544,6 +38552,9 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
           } else {
             state.settings.fontFamilyId = 'monas12';
           }
+        }
+        if (!BODY_MODES.some(m => m.id === state.settings.bodyWeightMode)) {
+          state.settings.bodyWeightMode = 'normal';
         }
         if (!BOLD_MODES.some(m => m.id === state.settings.pixelBoldMode)) {
           state.settings.pixelBoldMode = 'medium';
@@ -38555,7 +38566,6 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
         return state.settings;
       }
 
-      // 폰트 기본값 + 사용자 미세 조절값(-8 ~ +8, +일수록 글자가 아래로 내려감)으로 ascent/descent 계산
       function computeVerticalMetrics(fontObj, userOffset, isUploadedFont) {
         const offset = Number(userOffset) || 0;
         const hasBase = !isUploadedFont && fontObj && typeof fontObj.baseMid === 'number';
@@ -38591,7 +38601,6 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
         return '';
       }
 
-      // 직접 업로드한 TTF/OTF/WOFF2 폰트에도 세로 위치 미세 보정 적용
       function applyVerticalMetricsToUploadedFontFaces(activeMetrics) {
         if (!SUPPORTS_METRIC_OVERRIDE || !document.fonts) return;
         const activeUploadedId = state?.customLook?.activeCustomFontId || '';
@@ -38615,7 +38624,7 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
         });
       }
 
-      // 1) 20종 웹폰트 + 모나12 이모지 + 세로 기준선 보정 CSS 생성/갱신
+      // 1) 20종 웹폰트 + 모나12 이모지 + 세로 기준선 보정 + 본문/제목 두께 분리 CSS 생성
       function syncFontLibraryStylesheet(forceRebuild = false) {
         const s = ensureFontSettings();
         const hasUploaded = Boolean(state?.customLook?.activeCustomFontId);
@@ -38641,12 +38650,10 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
           ? activeMetrics.css
           : 'ascent-override: 94%; descent-override: 10%; line-gap-override: 0%;';
         const fallbackMetricCSS = activeMetrics ? activeMetrics.css : '';
-
-        // 구형 iOS Safari (ascent-override 미지원 브라우저) 대비 폴백 오프셋 계산
         const safariShiftPx = (!hasUploaded && activeFont.id === 'monas12' ? 1.4 : 0) + (s.fontVerticalOffset * 0.35);
 
         st.textContent = `
-          /* --- 모나12 컬러 이모지 전역 고정 (이모지와 같은 줄에 있어도 글자가 위로 밀리지 않도록 기준선 동기화) --- */
+          /* --- 모나12 컬러 이모지 전역 고정 --- */
           @font-face {
             font-family: 'Mona12ColorEmojiFixed';
             src: url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/Mona12ColorEmoji.woff2') format('woff2'),
@@ -38665,7 +38672,6 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
               U+FE0F, U+200D;
           }
 
-          /* 특수기호(·, ✕, ─, □ 등) 폴백 시에도 줄 높이가 틀어지지 않도록 기준선 동기화 */
           @font-face {
             font-family: 'CozyAlignedFallback';
             src: local('Pretendard'), local('Malgun Gothic'), local('Apple SD Gothic Neo'),
@@ -38677,7 +38683,7 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
           }
 
           /* --- 픽셀 · 도트 폰트 --- */
-@font-face {
+          @font-face {
             font-family: 'MonaS12Custom';
             src: url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12TextKR.woff2') format('woff2'),
                  url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12.woff2') format('woff2');
@@ -38688,7 +38694,8 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
             src: url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12TextKR-Bold.woff2') format('woff2'),
                  url('https://cdn.jsdelivr.net/gh/MonadABXY/mona-font/web/MonaS12-Bold.woff2') format('woff2');
             font-weight: 700; font-style: normal; font-display: swap; ${m('monas12')}
-          }          @font-face {
+          }
+          @font-face {
             font-family: 'PixelFull13';
             src: url('https://cdn.jsdelivr.net/gh/Project-Noonnu/2612021131@13/13/PixelKkwakchan13.woff2') format('woff2');
             font-weight: normal; font-style: normal; font-display: swap; ${m('pixelfull13')}
@@ -38887,7 +38894,7 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
             }
           }
 
-          /* 2. 모나12 컬러 이모지 고정 + 선택한 무료 폰트 + 기준선 동기화 폴백 전역 적용 */
+          /* 2. 폰트 패밀리 전역 적용 */
           html body:not(.has-user-uploaded-font),
           html body:not(.has-user-uploaded-font) input,
           html body:not(.has-user-uploaded-font) textarea,
@@ -38899,7 +38906,6 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
             font-family: 'Mona12ColorEmojiFixed', var(--active-system-font, 'MonaS12Custom'), 'CozyAlignedFallback', 'Pretendard', sans-serif !important;
           }
 
-          /* 구형 iOS Safari (ascent-override 미지원 브라우저 전용 안전 폴백) */
           ${!SUPPORTS_METRIC_OVERRIDE && Math.abs(safariShiftPx) >= 0.2 ? `
             html body button,
             html body .monthly-event-bar,
@@ -38909,33 +38915,60 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
             }
           ` : ''}
 
-          /* 3-A. 멀티 웨이트 폰트 정식 볼드 굵기 제어 */
-          html body.cozy-multiweight-font:not(.has-user-uploaded-font) :is(.font-bold, .font-extrabold, .font-semibold, b, strong) {
+          /* 3-A. 멀티 웨이트 폰트: 본문 두께 & 제목·볼드 두께 분리 제어 */
+          html body.cozy-multiweight-font,
+          html body.cozy-multiweight-font :is(input, textarea, select, .font-normal, .font-medium, .monthly-event-bar, #desktop-root .md-span-full-bar):not(.font-bold):not(.font-semibold):not(.font-extrabold):not(.md-timed-badge) {
+            font-weight: var(--cozy-body-weight, 400) !important;
+            font-synthesis: none !important;
+            text-shadow: none;
+            letter-spacing: normal;
+          }
+          html body.cozy-multiweight-font :is(.font-bold, .font-extrabold, .font-semibold, b, strong) {
             font-weight: var(--cozy-bold-weight, 600) !important;
             font-synthesis: none !important;
             text-shadow: none;
             letter-spacing: normal;
           }
 
-/* 3-B. 단일 웨이트 폰트 뭉침 없는 중간 볼드 보정 */
-          html body.cozy-singleweight-font:not(.has-user-uploaded-font):not(.cozy-bold-heavy) :is(.font-bold, .font-extrabold, .font-semibold, b, strong) {
+          /* 3-B. 단일 웨이트 폰트(픽셀·다꾸·업로드 폰트): 본문 두께 제어 */
+          html body.cozy-singleweight-font:not(.cozy-body-heavy),
+          html body.cozy-singleweight-font:not(.cozy-body-heavy) :is(input, textarea, select, .font-normal, .font-medium, .monthly-event-bar, #desktop-root .md-span-full-bar):not(.font-bold):not(.font-semibold):not(.font-extrabold):not(.md-timed-badge) {
             font-weight: 400 !important;
             font-synthesis: none !important;
-            text-shadow: var(--cozy-bold-shadow, 0.42px 0 0 currentColor);
-            letter-spacing: var(--cozy-bold-tracking, 0.012em);
+            text-shadow: var(--cozy-body-shadow, none);
+            letter-spacing: var(--cozy-body-tracking, 0em);
           }
-          html body.cozy-singleweight-font:not(.has-user-uploaded-font) .font-normal {
-            text-shadow: none !important;
-          }
-          html body.cozy-singleweight-font.cozy-bold-heavy:not(.has-user-uploaded-font) :is(.font-bold, .font-extrabold, .font-semibold, b, strong) {
+          html body.cozy-singleweight-font.cozy-body-heavy,
+          html body.cozy-singleweight-font.cozy-body-heavy :is(input, textarea, select, .font-normal, .font-medium, .monthly-event-bar, #desktop-root .md-span-full-bar):not(.font-bold):not(.font-semibold):not(.font-extrabold):not(.md-timed-badge) {
             font-weight: 700 !important;
             font-synthesis: weight !important;
             text-shadow: none;
             letter-spacing: normal;
           }
-          html body.cozy-singleweight-font:not(.has-user-uploaded-font):not(.cozy-bold-heavy) .standalone-clock-shadow {
+
+          /* 3-C. 단일 웨이트 폰트(픽셀·다꾸·업로드 폰트): 제목·볼드 두께 제어 */
+          html body.cozy-singleweight-font:not(.cozy-bold-heavy) :is(.font-bold, .font-extrabold, .font-semibold, b, strong) {
+            font-weight: 400 !important;
+            font-synthesis: none !important;
+            text-shadow: var(--cozy-bold-shadow, 0.42px 0 0 currentColor);
+            letter-spacing: var(--cozy-bold-tracking, 0.012em);
+          }
+          html body.cozy-singleweight-font.cozy-bold-heavy :is(.font-bold, .font-extrabold, .font-semibold, b, strong) {
+            font-weight: 700 !important;
+            font-synthesis: weight !important;
+            text-shadow: none;
+            letter-spacing: normal;
+          }
+
+          /* 바탕화면 시계 그림자 보존 */
+          html body.cozy-singleweight-font:not(.cozy-bold-heavy) .standalone-clock-shadow {
             text-shadow:
               var(--cozy-bold-clock-extra, 0.42px 0 0 currentColor),
+              0 2px 10px color-mix(in srgb, var(--paper-card) 85%, transparent),
+              0 1px 2px rgba(0, 0, 0, 0.08) !important;
+          }
+          html body.cozy-singleweight-font.cozy-bold-heavy .standalone-clock-shadow {
+            text-shadow:
               0 2px 10px color-mix(in srgb, var(--paper-card) 85%, transparent),
               0 1px 2px rgba(0, 0, 0, 0.08) !important;
           }
@@ -38944,24 +38977,31 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
         applyVerticalMetricsToUploadedFontFaces(hasUploaded ? activeMetrics : null);
       }
 
-      // 2) 선택된 폰트·볼드 두께·세로 높낮이를 즉시 화면에 반영
+      // 2) 선택된 폰트 · 본문 두께 · 제목 두께 · 높낮이를 즉시 화면에 반영
       window.applySystemFontLibrary = function () {
         const s = ensureFontSettings();
+        const hasUploaded = Boolean(state?.customLook?.activeCustomFontId);
         const fontObj = FONT_LIBRARY.find(f => f.id === s.fontFamilyId) || FONT_LIBRARY[0];
+        const bodyObj = BODY_MODES.find(m => m.id === s.bodyWeightMode) || BODY_MODES[0];
         const boldObj = BOLD_MODES.find(m => m.id === s.pixelBoldMode) || BOLD_MODES[1];
 
         syncFontLibraryStylesheet(false);
 
         const root = document.documentElement;
         root.style.setProperty('--active-system-font', fontObj.family);
+        root.style.setProperty('--cozy-body-weight', String(bodyObj.weight));
+        root.style.setProperty('--cozy-body-shadow', bodyObj.shadow);
+        root.style.setProperty('--cozy-body-tracking', bodyObj.tracking);
         root.style.setProperty('--cozy-bold-weight', String(boldObj.weight));
         root.style.setProperty('--cozy-bold-shadow', boldObj.shadow);
         root.style.setProperty('--cozy-bold-clock-extra', boldObj.clockExtra);
         root.style.setProperty('--cozy-bold-tracking', boldObj.tracking);
 
+        const isMulti = !hasUploaded && Boolean(fontObj.multiWeight);
         if (document.body) {
-          document.body.classList.toggle('cozy-multiweight-font', Boolean(fontObj.multiWeight));
-          document.body.classList.toggle('cozy-singleweight-font', !fontObj.multiWeight);
+          document.body.classList.toggle('cozy-multiweight-font', isMulti);
+          document.body.classList.toggle('cozy-singleweight-font', !isMulti);
+          document.body.classList.toggle('cozy-body-heavy', bodyObj.id === 'heavy');
           document.body.classList.toggle('cozy-bold-heavy', boldObj.id === 'heavy');
           document.body.classList.toggle('font-pixel', fontObj.cat === 'pixel');
           document.body.classList.toggle('font-gothic', fontObj.cat !== 'pixel');
@@ -39001,6 +39041,14 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
         }
       };
 
+      window.selectSystemBodyWeightMode = function (modeId) {
+        const s = ensureFontSettings();
+        s.bodyWeightMode = modeId;
+        window.applySystemFontLibrary();
+        saveState();
+        renderSystemFontLibraryPanel();
+      };
+
       window.selectSystemBoldMode = function (modeId) {
         const s = ensureFontSettings();
         s.pixelBoldMode = modeId;
@@ -39009,7 +39057,6 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
         renderSystemFontLibraryPanel();
       };
 
-      // 세로 위치(높낮이) 미세 조절 핸들러 (+는 아래로 내림, -는 위로 올림)
       window.stepFontVerticalOffset = function (delta) {
         const s = ensureFontSettings();
         s.fontVerticalOffset = Math.max(-8, Math.min(8, (Number(s.fontVerticalOffset) || 0) + delta));
@@ -39090,6 +39137,17 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
           `;
         }).join('');
 
+        const bodyButtonsHTML = BODY_MODES.map(m => {
+          const isAct = s.bodyWeightMode === m.id;
+          return `
+            <button type="button" onclick="selectSystemBodyWeightMode('${m.id}')"
+                    class="py-1.5 px-2 rounded-xl text-[11px] font-bold transition-all"
+                    style="background-color: ${isAct ? 'var(--accent-soft)' : 'var(--paper-card)'}; border: 1px solid ${isAct ? 'var(--accent)' : 'var(--border-soft)'};">
+              ${m.label}
+            </button>
+          `;
+        }).join('');
+
         const boldButtonsHTML = BOLD_MODES.map(m => {
           const isAct = s.pixelBoldMode === m.id;
           return `
@@ -39137,22 +39195,35 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
             </div>
           </div>
 
+          <!-- 본문 · 일반 글씨 두께 조절 -->
+          <div class="pt-2.5 space-y-2" style="border-top: 1px solid var(--line-subtle);">
+            <div class="flex items-center justify-between gap-2">
+              <p class="text-xs font-bold" style="color: var(--ink-mid);">📝 본문 · 일반 글씨 두께 조절</p>
+              <span class="text-[10.5px]" style="color: var(--ink-soft);">일기·메모·할일·달력 일정 글씨</span>
+            </div>
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              ${bodyButtonsHTML}
+            </div>
+          </div>
+
+          <!-- 제목 · 볼드 글씨 두께 조절 -->
           <div class="pt-2.5 space-y-2" style="border-top: 1px solid var(--line-subtle);">
             <div class="flex items-center justify-between gap-2">
               <p class="text-xs font-bold" style="color: var(--ink-mid);">⚖️ 제목 · 볼드 글씨 두께 조절</p>
-              <span class="text-[10.5px]" style="color: var(--ink-soft);">이모지: 모나12 컬러 이모지 고정 ✨</span>
+              <span class="text-[10.5px]" style="color: var(--ink-soft);">이모지: 모나12</span>
             </div>
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
               ${boldButtonsHTML}
             </div>
             <div class="p-2.5 rounded-xl cozy-card space-y-1.5">
               <div class="flex flex-wrap items-center gap-1.5">
-                <span class="px-2.5 py-0.5 rounded-full text-xs font-bold text-[#2E231D]" style="background-color: #FAD4DC;">치이카와</span>
+                <span class="px-2.5 py-0.5 rounded-full text-xs font-bold text-[#2E231D]" style="background-color: #FAD4DC;">일상</span>
                 <span class="px-2.5 py-0.5 rounded-full text-xs font-bold text-[#2E231D]" style="background-color: #D6E8FA;">기념일·생일</span>
                 <span class="w-6 h-6 rounded-full text-xs flex items-center justify-center font-bold accent-pill tabular-nums">10</span>
                 <span class="px-2.5 py-1 rounded-xl cozy-btn text-xs font-bold">🎲 랜덤추억</span>
               </div>
-              <p class="text-xs sm:text-sm font-bold">🍳☕🎀 오늘의 다꾸 일기장 · 배지 중앙 정렬 미리보기 ✨</p>
+              <p class="text-xs sm:text-sm font-bold">🍳☕🎀 오늘의 일기장 (제목 두께 미리보기)</p>
+              <p class="text-[11px] sm:text-xs font-normal" style="color: var(--ink-mid);">📅 일정 정리하고 🍰 디저트 먹기 · 2026.12.10 (본문 두께 미리보기)</p>
             </div>
           </div>
         `;
@@ -39220,6 +39291,8 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
         bootExpandedFontLibrary();
       }
     })();
+
+
     // ==================== [가계부 패치] 현금지갑·선불카드 마이너스 잔액 표시 허용 ('잔액 미설정' 방지) ====================
     (function applyNegativeCashWalletBalancePatch() {
       function formatSignedWon(amount) {
