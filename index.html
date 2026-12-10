@@ -43034,6 +43034,283 @@ if (typeof window.syncCustomFontsWithDrive === 'function') window.syncCustomFont
       }
     })();
 
+// ==================== [가계부 패치] 예산·비율 지출 차트 카테고리 숨기기 (저축·비상금 통합) ====================
+    (function applyBudgetChartHideCategoriesPatch() {
+      let hidePanelOpen = false;
+
+      function getHiddenChartCats() {
+        if (typeof state === 'undefined' || !state) return [];
+        if (!Array.isArray(state.budgetChartHiddenCats)) {
+          state.budgetChartHiddenCats = [];
+        }
+        // 기존 '저축·비상금 제외'가 켜져 있었다면 숨김 목록으로 1회 자동 통합
+        if (state.budget && state.budget.excludeSavingsInChart) {
+          ['적금·저축', '비상금'].forEach(cat => {
+            if (!state.budgetChartHiddenCats.includes(cat)) {
+              state.budgetChartHiddenCats.push(cat);
+            }
+          });
+          state.budget.excludeSavingsInChart = false;
+          if (typeof saveState === 'function') saveState();
+        }
+        return state.budgetChartHiddenCats;
+      }
+
+      window.toggleBudgetChartHidePanel = function () {
+        hidePanelOpen = !hidePanelOpen;
+        if (typeof renderBudget === 'function') renderBudget();
+      };
+
+      window.toggleBudgetChartHiddenCat = function (categoryName) {
+        if (!categoryName) return;
+        const list = getHiddenChartCats();
+        const idx = list.indexOf(categoryName);
+        if (idx === -1) list.push(categoryName);
+        else list.splice(idx, 1);
+
+        if (typeof saveState === 'function') saveState();
+        if (typeof renderBudget === 'function') renderBudget();
+      };
+
+      window.resetBudgetChartHiddenCats = function () {
+        if (typeof state !== 'undefined' && state) {
+          state.budgetChartHiddenCats = [];
+          if (state.budget) state.budget.excludeSavingsInChart = false;
+        }
+        if (typeof saveState === 'function') saveState();
+        if (typeof renderBudget === 'function') renderBudget();
+        if (typeof showToast === 'function') showToast('숨겨둔 카테고리를 모두 다시 표시했습니다.');
+      };
+
+      window.buildBudgetPlanAndChartSectionHTML = function (ym, isCompactOverview = false) {
+        const [, curM] = ym.split('-').map(Number);
+        const budgets = ensureBudgetPlanData();
+        const chartStyle = state.budget.pieChartStyle || 'pie';
+
+        const allSpentInfo = computeCategoryBreakdownForMonth(ym, false);
+        const hiddenList = getHiddenChartCats();
+        const hiddenSet = new Set(hiddenList);
+
+        // 숨긴 카테고리(적금·저축, 비상금 포함)를 제외하고 원형/도넛 차트 비율(%) 재계산
+        const visibleEntries = allSpentInfo.entries.filter(e => !hiddenSet.has(e.category));
+        const visibleTotalSpent = visibleEntries.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+        const chartEntries = visibleEntries.map(e => ({
+          ...e,
+          pct: visibleTotalSpent > 0 ? (e.amount / visibleTotalSpent) * 100 : 0
+        }));
+
+        const hiddenInMonthCount = allSpentInfo.entries.filter(e => hiddenSet.has(e.category)).length;
+        const totalHiddenCount = hiddenList.length;
+
+        // 숨기기 패널에 표시할 카테고리 목록 (적금·저축, 비상금 포함 전체)
+        const monthSpentCats = allSpentInfo.entries.map(e => e.category);
+        const allExpCats = typeof getBudgetCategories === 'function' ? getBudgetCategories('expense') : [];
+        const panelCats = Array.from(new Set([...monthSpentCats, ...hiddenList, ...allExpCats]));
+
+        const hidePanelHTML = hidePanelOpen ? `
+          <div class="p-3 rounded-xl cozy-sub-card space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span class="font-bold" style="color: var(--ink-mid);">🙈 차트에서 안 볼 카테고리를 눌러 숨겨주세요</span>
+              <div class="flex items-center gap-1.5">
+                ${totalHiddenCount > 0 ? `
+                  <button type="button" onclick="resetBudgetChartHiddenCats()"
+                          class="px-2 py-0.5 rounded-lg cozy-btn font-bold text-[10.5px]">↺ 전체 표시</button>
+                ` : ''}
+                <button type="button" onclick="toggleBudgetChartHidePanel()"
+                        class="px-2 py-0.5 rounded-lg cozy-btn font-bold text-[10.5px]">닫기 ✕</button>
+              </div>
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              ${panelCats.map(cat => {
+                const isHidden = hiddenSet.has(cat);
+                return `
+                  <button type="button" onclick="toggleBudgetChartHiddenCat('${escapeJsStr(cat)}')"
+                          class="px-2.5 py-1 rounded-full text-[11px] font-bold transition-all ${isHidden ? 'cozy-card opacity-55 line-through' : 'accent-btn'}"
+                          title="${isHidden ? '클릭하여 차트에 다시 표시' : '클릭하여 차트에서 숨기기'}">
+                    ${isHidden ? '🙈 ' : '✓ '}${escapeHtml(cat)}
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        ` : '';
+
+        const totalBudgetLimit = budgets.reduce((sum, b) => sum + (Math.max(0, Number(b.amount) || 0)), 0);
+        const totalBudgetedSpent = budgets.reduce((sum, b) => sum + (allSpentInfo.spentMap[b.category] || 0), 0);
+        const totalRemain = totalBudgetLimit - totalBudgetedSpent;
+        const totalUsedPct = totalBudgetLimit > 0 ? Math.min(100, Math.round((totalBudgetedSpent / totalBudgetLimit) * 100)) : 0;
+
+        const legendHTML = chartEntries.length > 0
+          ? chartEntries.map(item => `
+              <div onclick="filterLedgerByCategory('${escapeJsStr(item.category)}')"
+                   class="flex items-center justify-between gap-2 py-1.5 px-2.5 rounded-xl hover:bg-black/[0.03] cursor-pointer transition-colors text-xs">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="w-3 h-3 rounded-full shrink-0" style="background-color: ${item.color}; border: 1px solid rgba(0,0,0,0.12);"></span>
+                  <span class="font-bold truncate">${escapeHtml(item.category)}</span>
+                </div>
+                <div class="flex items-center gap-2 shrink-0 tabular-nums">
+                  <span class="px-1.5 py-0.5 rounded-md cozy-sub-card text-[11px] font-bold">${item.pct.toFixed(1)}%</span>
+                  <span class="font-bold">${formatWon(item.amount)}</span>
+                </div>
+              </div>
+            `).join('')
+          : `<div class="py-6 text-center space-y-2">
+               <p class="text-xs" style="color: var(--ink-soft);">
+                 ${hiddenInMonthCount > 0 ? '이번 달 지출 카테고리가 모두 숨김 상태입니다.' : `${curM}월에 지출 내역을 기록하면 카테고리 비율이 원형판에 표시됩니다.`}
+               </p>
+               ${hiddenInMonthCount > 0 ? `<button type="button" onclick="resetBudgetChartHiddenCats()" class="px-3 py-1 rounded-xl cozy-btn accent-btn text-xs font-bold">↺ 숨김 해제</button>` : ''}
+             </div>`;
+
+        const budgetRowsHTML = budgets.length > 0
+          ? budgets.map(b => {
+              const limit = Math.max(0, Number(b.amount) || 0);
+              const spent = allSpentInfo.spentMap[b.category] || 0;
+              const diff = limit - spent;
+              const rawPct = limit > 0 ? Math.round((spent / limit) * 100) : (spent > 0 ? 100 : 0);
+              const barPct = Math.min(100, Math.max(0, rawPct));
+              const isOver = diff < 0;
+              const isWarn = !isOver && rawPct >= 80;
+              const barColor = isOver ? '#E11D48' : (isWarn ? '#F59E0B' : (b.color || 'var(--accent)'));
+
+              return `
+                <div class="p-3 rounded-xl cozy-sub-card space-y-2">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-2 min-w-0">
+                      <span class="w-3 h-3 rounded-full shrink-0" style="background-color: ${b.color || '#E98B7E'}; border: 1px solid rgba(0,0,0,0.12);"></span>
+                      <span class="text-xs sm:text-sm font-bold truncate">${escapeHtml(b.category)}</span>
+                      <button type="button" onclick="openQuickTxWithCategory('${escapeJsStr(b.category)}')"
+                              class="text-[10px] px-1.5 py-0.5 rounded cozy-btn font-bold shrink-0" title="이 카테고리로 바로 지출 기록">+ 지출</button>
+                    </div>
+                    <div class="text-right shrink-0">
+                      <span class="text-xs sm:text-sm font-bold tabular-nums ${isOver ? 'text-rose-600' : 'text-emerald-700'}">
+                        ${isOver ? `${formatWon(Math.abs(diff))} 초과` : `${formatWon(diff)} 사용 가능`}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div class="w-full h-2.5 rounded-full overflow-hidden" style="background-color: var(--paper-card); border: 1px solid var(--line-subtle);">
+                    <div class="h-full rounded-full transition-all duration-300" style="width: ${barPct}%; background-color: ${barColor};"></div>
+                  </div>
+
+                  <div class="flex items-center justify-between text-[11px] tabular-nums" style="color: var(--ink-mid);">
+                    <span>사용 ${formatWon(spent)} / 월 예산 ${formatWon(limit)}</span>
+                    <span class="font-bold ${isOver ? 'text-rose-600' : ''}">${rawPct}%</span>
+                  </div>
+                </div>
+              `;
+            }).join('')
+          : `<div class="p-6 text-center text-xs rounded-xl cozy-sub-card" style="color: var(--ink-soft);">
+               아직 설정한 월 소비 예산이 없습니다. 우측 상단 <b>[🎯 예산 설정·추가]</b> 버튼을 눌러 생활비·취미비용 등을 정해보세요!
+             </div>`;
+
+        const budgetedSet = new Set(budgets.map(b => b.category));
+        const unbudgetedEntries = allSpentInfo.entries.filter(e =>
+          !budgetedSet.has(e.category) &&
+          !hiddenSet.has(e.category) &&
+          e.category !== '적금·저축' &&
+          e.category !== '비상금'
+        );
+        const unbudgetedHTML = (!isCompactOverview && unbudgetedEntries.length > 0) ? `
+          <div class="pt-2 space-y-1.5" style="border-top: 1px solid var(--line-subtle);">
+            <p class="text-[11px] font-bold" style="color: var(--ink-soft);">💡 아직 월 예산이 안 정해진 소비 카테고리</p>
+            <div class="flex flex-wrap gap-1.5">
+              ${unbudgetedEntries.map(u => `
+                <button type="button" onclick="openBudgetPlanModal('${escapeJsStr(u.category)}')"
+                        class="px-2.5 py-1 rounded-full cozy-btn text-[11px] font-bold">
+                  + ${escapeHtml(u.category)} (${formatWon(u.amount)} 사용중) 예산 정하기
+                </button>
+              `).join('')}
+            </div>
+          </div>
+        ` : '';
+
+        return `
+          <div class="grid grid-cols-1 xl:grid-cols-2 gap-5 items-stretch">
+            <!-- 1. 원형 / 도넛 지출 비율 카드 -->
+            <div class="cozy-card rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4">
+              <div class="space-y-2.5">
+                <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
+                  <div>
+                    <h3 class="text-sm sm:text-base font-bold">🥧 ${curM}월 카테고리별 지출 비율</h3>
+                    <p class="text-[11px]" style="color: var(--ink-soft);">원형판 조각이나 항목을 누르면 해당 지출 내역으로 이동합니다.</p>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <button type="button" onclick="toggleBudgetChartHidePanel()"
+                            class="px-2.5 py-1 rounded-lg text-[11px] font-bold ${totalHiddenCount > 0 || hidePanelOpen ? 'accent-btn' : 'cozy-btn'}">
+                      ${totalHiddenCount > 0 ? `🙈 숨김 ${totalHiddenCount}개` : '🙈 카테고리 숨기기'}
+                    </button>
+                    <button type="button" onclick="toggleBudgetPieStyle()"
+                            class="px-2.5 py-1 rounded-lg cozy-btn text-[11px] font-bold">
+                      ${chartStyle === 'pie' ? '원형판 ◐' : '도넛판 ◎'}
+                    </button>
+                  </div>
+                </div>
+                ${hidePanelHTML}
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-[auto_1fr] gap-4 items-center my-auto py-1">
+                ${buildCategoryPieChartSVG(chartEntries, visibleTotalSpent, chartStyle)}
+                <div class="space-y-1 max-h-60 overflow-y-auto pr-1">
+                  <div class="flex items-center justify-between px-2.5 pb-1.5 text-[11px] font-bold" style="color: var(--ink-soft); border-bottom: 1px solid var(--line-subtle);">
+                    <span>
+                      카테고리 (${chartEntries.length}개)${hiddenInMonthCount > 0 ? ` · <button type="button" onclick="toggleBudgetChartHidePanel()" class="underline" style="color: var(--accent);">${hiddenInMonthCount}개 숨김</button>` : ''}
+                    </span>
+                    <span class="tabular-nums">합계 ${formatWon(visibleTotalSpent)}</span>
+                  </div>
+                  ${legendHTML}
+                </div>
+              </div>
+            </div>
+
+            <!-- 2. 카테고리별 소비 가능 예산 카드 -->
+            <div class="cozy-card rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4">
+              <div class="space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5" style="border-bottom: 1px solid var(--line-subtle);">
+                  <div>
+                    <h3 class="text-sm sm:text-base font-bold">🎯 ${curM}월 카테고리별 소비 가능 예산</h3>
+                    <p class="text-[11px]" style="color: var(--ink-soft);">생활비·취미비용 등 매달 정해둔 예산에서 얼마 남았는지 자동 계산됩니다.</p>
+                  </div>
+                  <button type="button" onclick="openBudgetPlanModal()"
+                          class="px-3 py-1.5 rounded-xl cozy-btn accent-btn text-xs font-bold shrink-0">
+                    🎯 예산 설정·추가
+                  </button>
+                </div>
+
+                ${totalBudgetLimit > 0 ? `
+                  <div class="p-3.5 rounded-xl flex flex-col gap-1.5"
+                       style="background-color: color-mix(in srgb, var(--accent-soft) 38%, var(--paper-card)); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);">
+                    <div class="flex items-center justify-between text-xs font-bold">
+                      <span>이달의 총 예산 잔액</span>
+                      <span class="text-sm sm:text-base tabular-nums ${totalRemain < 0 ? 'text-rose-600' : ''}" style="${totalRemain < 0 ? '' : 'color: var(--accent);'}">
+                        ${totalRemain < 0 ? `${formatWon(Math.abs(totalRemain))} 초과` : `${formatWon(totalRemain)} 남음`}
+                      </span>
+                    </div>
+                    <div class="w-full h-2 rounded-full overflow-hidden" style="background-color: var(--paper-card);">
+                      <div class="h-full rounded-full transition-all"
+                           style="width: ${totalUsedPct}%; background-color: ${totalRemain < 0 ? '#E11D48' : 'var(--accent)'};"></div>
+                    </div>
+                    <div class="flex items-center justify-between text-[11px] tabular-nums" style="color: var(--ink-mid);">
+                      <span>예산 카테고리 소비 ${formatWon(totalBudgetedSpent)} / 총 예산 ${formatWon(totalBudgetLimit)}</span>
+                      <span class="font-bold">${totalUsedPct}% 사용</span>
+                    </div>
+                  </div>
+                ` : ''}
+
+                <div class="space-y-2.5 ${isCompactOverview ? 'max-h-[300px]' : 'max-h-[420px]'} overflow-y-auto pr-0.5">
+                  ${budgetRowsHTML}
+                </div>
+              </div>
+
+              ${unbudgetedHTML}
+            </div>
+          </div>
+        `;
+      };
+
+      if (typeof winState !== 'undefined' && winState.budget?.open && typeof renderBudget === 'function') {
+        renderBudget();
+      }
+    })();
 
 
   </script>
