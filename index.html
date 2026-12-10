@@ -42108,6 +42108,407 @@
       }
     })();
 
+// ==================== [통합 개선 패치] 메모위젯 포커스·백스페이스 수정 + 가계부 수단·카테고리 이중필터 + 메모/시간일정 말줄임(...) 해제 ====================
+    (function applyMemoFocusFinanceCatWrapPatch() {
+      let selectedFinCategories = new Set(); // 빈 Set = '전체 카테고리'
+      let isApplyingFinCat = false;
+      let finObserverTimer = null;
+
+      // ---------------- 1. 스타일 주입: 말줄임(...) 해제 & 카테고리 필터 디자인 ----------------
+      function injectPatchStyles() {
+        if (document.getElementById('memo-fin-wrap-fix-style')) return;
+        const st = document.createElement('style');
+        st.id = 'memo-fin-wrap-fix-style';
+        st.textContent = `
+          /* 기존 중복 가계부 필터바가 있었다면 숨김 (기본 필터 카드 안으로 통합) */
+          .fin-filter-bar {
+            display: none !important;
+          }
+          .fin-cat-hidden-row {
+            display: none !important;
+          }
+
+          /* 1) 먼슬리 & 미니달력 시간 지정 일정 '...' 말줄임 완전 해제 및 자연스러운 줄바꿈 */
+          #desktop-root .md-timed-single-bar {
+            height: auto !important;
+            min-height: 18px !important;
+            white-space: normal !important;
+            overflow: visible !important;
+            align-items: flex-start !important;
+            padding-top: 2px !important;
+            padding-bottom: 2px !important;
+          }
+          #desktop-root .md-timed-single-bar .md-timed-badge {
+            flex-shrink: 0 !important;
+            margin-top: 1px !important;
+          }
+          #desktop-root .md-timed-single-bar .md-timed-title,
+          #desktop-root .md-timed-single-bar span:not(.md-timed-badge) {
+            white-space: normal !important;
+            overflow: visible !important;
+            text-overflow: clip !important;
+            word-break: break-all !important;
+            overflow-wrap: anywhere !important;
+            display: block !important;
+            line-height: 1.25 !important;
+          }
+
+          /* 2) 가계부 수입·지출 내역의 긴 제목·메모 '...' 말줄임 해제 */
+          .fin-tx-row-unclamped,
+          .fin-tx-row-unclamped .truncate,
+          .fin-tx-row-unclamped [class*="line-clamp"] {
+            white-space: normal !important;
+            overflow: visible !important;
+            text-overflow: clip !important;
+            -webkit-line-clamp: unset !important;
+            display: block !important;
+            word-break: break-word !important;
+            overflow-wrap: anywhere !important;
+          }
+
+          /* 3) 가계부 '전체 수단' 아래 카테고리 필터 줄 */
+          .fin-native-cat-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 6px;
+            margin-top: 8px;
+            padding-top: 8px;
+            border-top: 1px dashed var(--line-subtle, rgba(0, 0, 0, 0.08));
+          }
+        `;
+        document.head.appendChild(st);
+      }
+
+      // ---------------- 2. 바탕화면 메모 위젯 포커스 유지 & 백스페이스 뒤로가기 방지 ----------------
+      function isDesktopMemoField(el) {
+        if (!el || !el.tagName) return false;
+        const tag = el.tagName.toUpperCase();
+        const isEditable = tag === 'TEXTAREA' || tag === 'INPUT' || el.isContentEditable;
+        if (!isEditable) return false;
+
+        // 모달이나 일반 앱 창 내부가 아닌 바탕화면 위젯 영역의 입력창인지 판별
+        if (el.closest('.app-window, [id^="win-"], [id*="modal"], [id*="backdrop"]')) return false;
+        return Boolean(el.closest('#desktop-root, [id*="widget"], [class*="widget"], [id*="memo"], [class*="memo"]'));
+      }
+
+      // 타이핑 중 renderDesktopWidgets()가 호출되어 DOM을 통째로 갈아끼우는 현상 차단
+      function hookDesktopWidgetsRenderForMemo() {
+        const fnNames = ['renderDesktopWidgets', 'renderWidgets', 'renderMemoWidget'];
+        fnNames.forEach((fnName) => {
+          const orig = window[fnName];
+          if (typeof orig === 'function' && !orig.__memoFocusGuarded) {
+            window[fnName] = function () {
+              const active = document.activeElement;
+              if (isDesktopMemoField(active)) {
+                // 사용자가 바탕화면 메모장에 입력 중일 때는 위젯 리렌더링을 보류하여 포커스·커서 유지
+                if (!active.__memoBlurSyncHooked) {
+                  active.__memoBlurSyncHooked = true;
+                  active.addEventListener('blur', () => {
+                    setTimeout(() => {
+                      if (!isDesktopMemoField(document.activeElement)) {
+                        orig.apply(window, []);
+                      }
+                    }, 80);
+                  }, { once: true });
+                }
+                return;
+              }
+              return orig.apply(this, arguments);
+            };
+            window[fnName].__memoFocusGuarded = true;
+          }
+        });
+      }
+
+      // 혹시 다른 경로로 메모 DOM이 교체되더라도 즉시 값·커서 위치 복구 + 백스페이스 뒤로가기 차단
+      let lastMemoSnap = null;
+
+      document.addEventListener('keydown', (e) => {
+        const el = e.target;
+        if (isDesktopMemoField(el)) {
+          // 이벤트 버블링으로 상위 단축키나 뒤로가기가 실행되지 않도록 보호
+          e.stopPropagation();
+          if (e.key === 'Backspace') {
+            // 입력창 내부 기본 글자 지우기는 허용하되 브라우저 네비게이션은 개입 못 하게 고정
+            lastMemoSnap = {
+              id: el.id || '',
+              placeholder: el.getAttribute('placeholder') || '',
+              start: el.selectionStart,
+              end: el.selectionEnd
+            };
+          }
+        } else if (e.key === 'Backspace') {
+          const tag = (el?.tagName || '').toUpperCase();
+          const inAnyInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable;
+          if (!inAnyInput) {
+            // 포커스가 잠깐 풀렸을 때 백스페이스를 눌러 페이지가 뒤로 가버리는 현상 원천 차단
+            e.preventDefault();
+          }
+        }
+      }, true);
+
+      document.addEventListener('input', (e) => {
+        const el = e.target;
+        if (!isDesktopMemoField(el)) return;
+        lastMemoSnap = {
+          id: el.id || '',
+          placeholder: el.getAttribute('placeholder') || '',
+          val: el.value,
+          pos: el.selectionStart
+        };
+
+        // 한 글자 입력 직후 만약 포커스가 body로 튕겼다면 즉시 새 메모창을 찾아 커서 복원
+        requestAnimationFrame(() => {
+          if (document.activeElement && document.activeElement !== document.body) return;
+          if (!lastMemoSnap) return;
+          let target = lastMemoSnap.id ? document.getElementById(lastMemoSnap.id) : null;
+          if (!target && lastMemoSnap.placeholder) {
+            target = document.querySelector(`textarea[placeholder="${lastMemoSnap.placeholder.replace(/"/g, '\\"')}"]`);
+          }
+          if (!target) {
+            target = Array.from(document.querySelectorAll('textarea')).find(isDesktopMemoField);
+          }
+          if (target) {
+            target.focus();
+            if (typeof lastMemoSnap.pos === 'number') {
+              try { target.setSelectionRange(lastMemoSnap.pos, lastMemoSnap.pos); } catch (err) {}
+            }
+          }
+        });
+      }, true);
+
+      // ---------------- 3. 가계부 '전체 수단' 아래 '전체 카테고리' 필터 줄 추가 & 메모 말줄임 해제 ----------------
+      function collectAllFinanceCategories(txRows) {
+        const cats = new Set();
+
+        // 1) state에 저장된 가계부 카테고리 목록 우선 수집 (내역이 0건이어도 카테고리 버튼 표시)
+        if (typeof state !== 'undefined' && state) {
+          ['budgetCategories', 'financeCategories', 'ledgerCategories', 'expenseCategories', 'incomeCategories'].forEach((k) => {
+            const arr = state[k];
+            if (Array.isArray(arr)) {
+              arr.forEach((c) => {
+                if (!c) return;
+                const name = typeof c === 'string' ? c.trim() : String(c.name || c.label || c.title || '').trim();
+                if (name) cats.add(name);
+              });
+            }
+          });
+
+          // state 내 가계부 거래 배열에서도 카테고리명 수집
+          ['transactions', 'budgetEntries', 'ledger', 'expenses', 'financeLogs', 'budgetLogs', 'records'].forEach((k) => {
+            const arr = state[k];
+            if (Array.isArray(arr)) {
+              arr.forEach((it) => {
+                if (!it || typeof it !== 'object') return;
+                if ('amount' in it || 'paymentMethod' in it || 'methodId' in it || 'cardId' in it) {
+                  const cn = String(it.category || it.categoryName || it.cat || '').trim();
+                  if (cn && !/^cat_/.test(cn)) cats.add(cn);
+                }
+              });
+            }
+          });
+        }
+
+        // 2) 현재 화면에 렌더링된 내역 행에서 카테고리 배지 추출
+        txRows.forEach((info) => {
+          if (info.category && info.category !== '기타') cats.add(info.category);
+        });
+
+        return Array.from(cats);
+      }
+
+      function parseTxRow(row, knownMethodNames) {
+        const text = (row.textContent || '').replace(/\s+/g, ' ').trim();
+
+        // 수입 / 지출 판별
+        let isIncome = /\+\s*(?:₩|￦)?\s*[0-9,]+/.test(text) || (!/-\s*(?:₩|￦)?\s*[0-9,]+/.test(text) && /수입/.test(text));
+
+        // 금액 추출 (₩12,000 또는 12,000원 모두 지원)
+        let amount = 0;
+        const wonPrefix = text.match(/[+-]?\s*(?:₩|￦)\s*([0-9]{1,3}(?:,[0-9]{3})+|\d+)/);
+        const wonSuffix = text.match(/[+-]?\s*([0-9]{1,3}(?:,[0-9]{3})+|\d+)\s*원/);
+        if (wonPrefix) amount = parseInt(wonPrefix[1].replace(/,/g, ''), 10) || 0;
+        else if (wonSuffix) amount = parseInt(wonSuffix[1].replace(/,/g, ''), 10) || 0;
+
+        // 카테고리 배지 추출 (결제수단 이름·날짜·금액·버튼 제외)
+        let category = '';
+        const chips = Array.from(row.querySelectorAll('span, div')).filter((el) => {
+          if (el.children.length > 0) return false;
+          const t = (el.textContent || '').trim();
+          if (!t || t.length > 18) return false;
+          if (/^[+-]?\s*(?:₩|￦)?\s*[0-9,]+\s*원?$/.test(t)) return false;
+          if (/^\d{4}[-./]\d{1,2}[-./]\d{1,2}/.test(t) || /^\d{1,2}월\s*\d{1,2}일/.test(t) || /^\d{1,2}:\d{2}$/.test(t)) return false;
+          if (/^(삭제|수정|편집|수입|지출|고정|할부)$/.test(t)) return false;
+          if (knownMethodNames.has(t)) return false;
+          const cls = String(el.className || '');
+          return /rounded|px-|badge|tag|chip|sub-card/.test(cls);
+        });
+
+        if (chips.length > 0) {
+          category = chips[0].textContent.trim();
+        }
+
+        return { el: row, isIncome, amount, category: category || '기타', fullText: text };
+      }
+
+      function applyFinanceCategoryRowAndUnclamp() {
+        if (isApplyingFinCat) return;
+
+        // 1) '전체 수단' 버튼 찾기 (스크린샷의 기본 필터 카드 정확히 타겟팅)
+        const allMethodBtn = Array.from(document.querySelectorAll('button')).find(
+          b => (b.textContent || '').replace(/\s+/g, '') === '전체수단'
+        );
+        if (!allMethodBtn || allMethodBtn.offsetParent === null) return;
+
+        const methodRow = allMethodBtn.closest('div');
+        const filterCard = methodRow?.closest('.cozy-sub-card, .cozy-card, [class*="rounded-2xl"], [class*="rounded-xl"]') || methodRow?.parentElement;
+        if (!methodRow || !filterCard) return;
+
+        isApplyingFinCat = true;
+        try {
+          // 결제수단 이름 목록 확보 (카테고리 배지와 구분하기 위함)
+          const knownMethodNames = new Set(
+            Array.from(methodRow.querySelectorAll('button'))
+              .map(b => (b.textContent || '').trim())
+              .filter(Boolean)
+          );
+
+          // 2) 필터 카드 아래의 수입·지출 내역 리스트 행 찾기
+          const tabRoot = filterCard.parentElement || document;
+          const rowCandidates = Array.from(tabRoot.querySelectorAll('div, li')).filter((el) => {
+            if (filterCard.contains(el) || el.contains(filterCard)) return false;
+            if (el.closest('#fin-only-write-backdrop, #universal-card-edit-backdrop')) return false;
+            const hasDel = el.querySelector('button[onclick*="delete"], button[onclick*="Delete"], button[onclick*="remove"], button[onclick*="Remove"], button[onclick*="del"]');
+            const txt = el.textContent || '';
+            const hasMoney = /(?:₩|￦)\s*[0-9,]+|[0-9,]+\s*원/.test(txt);
+            return Boolean(hasDel && hasMoney && el.offsetHeight >= 22 && el.offsetHeight < 260);
+          });
+
+          const leafRows = rowCandidates.filter(el => !rowCandidates.some(other => other !== el && el.contains(other)));
+
+          // 내역 행의 긴 메모 '...' 말줄임 해제 클래스 부여
+          leafRows.forEach((row) => {
+            row.classList.add('fin-tx-row-unclamped');
+          });
+
+          const parsedRows = leafRows.map(r => parseTxRow(r, knownMethodNames));
+          const categories = collectAllFinanceCategories(parsedRows);
+
+          // 사라진 카테고리가 선택되어 있었다면 정리
+          Array.from(selectedFinCategories).forEach((c) => {
+            if (categories.length > 0 && !categories.includes(c) && c !== '기타') {
+              selectedFinCategories.delete(c);
+            }
+          });
+
+          // 3) '전체 수단' 줄 바로 아래에 '전체 카테고리' 줄 생성/갱신
+          // 활성/비활성 버튼 디자인을 기존 '전체 수단' 줄의 버튼 클래스에서 그대로 복사하여 테마 100% 일치
+          const sampleBtns = Array.from(methodRow.querySelectorAll('button'));
+          const activeSample = sampleBtns.find(b => /accent|pink|rose|bg-/.test(b.className) && b === allMethodBtn) || sampleBtns[0];
+          const inactiveSample = sampleBtns.find(b => b !== activeSample) || sampleBtns[0];
+
+          const activeCls = activeSample?.className || 'px-3 py-1 rounded-full cozy-btn accent-btn text-xs font-bold';
+          const inactiveCls = inactiveSample?.className || 'px-3 py-1 rounded-full cozy-btn text-xs font-bold';
+
+          let catRow = filterCard.querySelector('.fin-native-cat-row');
+          if (!catRow) {
+            catRow = document.createElement('div');
+            catRow.className = 'fin-native-cat-row';
+            methodRow.insertAdjacentElement('afterend', catRow);
+          }
+
+          catRow.innerHTML = '';
+
+          const makeChip = (label, isActive, onClick) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = isActive ? activeCls : inactiveCls;
+            if (isActive && activeCls === inactiveCls) {
+              btn.style.background = 'var(--accent, #e5989b)';
+              btn.style.color = '#fff';
+            }
+            btn.textContent = label;
+            btn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              onClick();
+            });
+            return btn;
+          };
+
+          catRow.appendChild(
+            makeChip('전체 카테고리', selectedFinCategories.size === 0, () => {
+              selectedFinCategories.clear();
+              applyFinanceCategoryRowAndUnclamp();
+            })
+          );
+
+          categories.forEach((catName) => {
+            const isSel = selectedFinCategories.has(catName);
+            catRow.appendChild(
+              makeChip(catName, isSel, () => {
+                if (selectedFinCategories.has(catName)) selectedFinCategories.delete(catName);
+                else selectedFinCategories.add(catName);
+                applyFinanceCategoryRowAndUnclamp();
+              })
+            );
+          });
+
+          // 4) 선택된 카테고리로 2차 필터링 적용 (기존 구분필터 + 결제수단 필터 결과 위에 중첩 적용)
+          let filteredIncome = 0;
+          let filteredExpense = 0;
+
+          parsedRows.forEach((info) => {
+            const matchCat =
+              selectedFinCategories.size === 0 ||
+              selectedFinCategories.has(info.category) ||
+              Array.from(selectedFinCategories).some(c => info.fullText.includes(c));
+
+            info.el.classList.toggle('fin-cat-hidden-row', !matchCat);
+            if (matchCat) {
+              if (info.isIncome) filteredIncome += info.amount;
+              else filteredExpense += info.amount;
+            }
+          });
+
+          // 카테고리 필터가 걸려 있을 때 우측 '수입 +₩0  지출 -₩0' 합계도 필터된 금액으로 동기화
+          if (selectedFinCategories.size > 0 && parsedRows.length > 0) {
+            const spans = Array.from(methodRow.querySelectorAll('span, div')).filter(el => el.children.length === 0);
+            const incEl = spans.find(el => /수입\s*\+/.test(el.textContent || ''));
+            const expEl = spans.find(el => /지출\s*-/.test(el.textContent || ''));
+            if (incEl) incEl.textContent = `수입 +₩${filteredIncome.toLocaleString()}`;
+            if (expEl) expEl.textContent = `지출 -₩${filteredExpense.toLocaleString()}`;
+          }
+        } finally {
+          isApplyingFinCat = false;
+        }
+      }
+
+      function scheduleFinUpdate() {
+        if (isApplyingFinCat) return;
+        clearTimeout(finObserverTimer);
+        finObserverTimer = setTimeout(() => {
+          hookDesktopWidgetsRenderForMemo();
+          applyFinanceCategoryRowAndUnclamp();
+        }, 60);
+      }
+
+      function boot() {
+        injectPatchStyles();
+        hookDesktopWidgetsRenderForMemo();
+        applyFinanceCategoryRowAndUnclamp();
+
+        const obs = new MutationObserver(scheduleFinUpdate);
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', boot);
+      } else {
+        boot();
+      }
+    })();
+
   </script>
 </body>
 </html>
